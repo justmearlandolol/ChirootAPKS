@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chiroot</string>
+
+    <string name="loading_message">Memuat Chiroot…</string>
+    <string name="error_title">Tidak dapat memuat halaman</string>
+    <string name="error_offline">Tidak ada koneksi internet. Periksa jaringan lalu coba lagi.</string>
+    <string name="error_generic">Terjadi kesalahan saat memuat halaman.</string>
+    <string name="error_auth">Sesi tidak valid atau sudah berakhir. Silakan masuk kembali.</string>
+    <string name="retry">Coba Lagi</string>
+    <string name="exit_hint">Tekan sekali lagi untuk keluar</string>
+    <string name="notification_channel_name">Pemutaran musik</string>
+    <string name="notification_channel_description">Kontrol pemutaran musik Chiroot</string>
+    <string name="notification_title">Chiroot</string>
+    <string name="notification_idle">Tidak ada lagu diputar</string>
+    <string name="action_play">Putar</string>
+    <string name="action_pause">Jeda</string>
+    <string name="action_next">Lagu berikutnya</string>
+    <string name="action_previous">Lagu sebelumnya</string>
+    <string name="no_browser">Tidak ada aplikasi browser untuk membuka tautan ini.</string>
+</resources>

@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Sampled from the supplied Chiroot logo (favicon.png). -->
+    <color name="chiroot_bg">#D7ED86</color>
+    <color name="chiroot_dark">#202019</color>
+    <color name="chiroot_white">#F4EFDF</color>
+    <color name="ic_launcher_background">#D7ED86</color>
+</resources>

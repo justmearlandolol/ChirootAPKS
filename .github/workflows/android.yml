@@ -1,0 +1,135 @@
+name: Android CI
+
+on:
+  push:
+    branches: [ main, 'arena/**' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Test, debug & release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Configure APK signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          # Prefer the stable keystore stored in repo secrets. Without it, fall
+          # back to an ephemeral CI key so the release APK is still installable
+          # (a throwaway key, never a committed credential).
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/chiroot.keystore"
+            echo "CHIROOT_KEYSTORE_PATH=$RUNNER_TEMP/chiroot.keystore" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEY_ALIAS=${KEY_ALIAS:-chiroot}" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "Signing with repository secret keystore."
+          else
+            keytool -genkeypair -keystore "$RUNNER_TEMP/chiroot.keystore" \
+              -alias chiroot -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass chiroot-ci -keypass chiroot-ci \
+              -dname "CN=Chiroot Personal, O=Chiroot, L=Jakarta, C=ID"
+            echo "CHIROOT_KEYSTORE_PATH=$RUNNER_TEMP/chiroot.keystore" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEYSTORE_PASSWORD=chiroot-ci" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEY_ALIAS=chiroot" >> "$GITHUB_ENV"
+            echo "CHIROOT_KEY_PASSWORD=chiroot-ci" >> "$GITHUB_ENV"
+            echo "No KEYSTORE_BASE64 secret; using ephemeral CI key."
+          fi
+
+      - name: Run unit tests
+        run: gradle :app:testDebugUnitTest --stacktrace
+
+      - name: Build debug APK
+        run: gradle :app:assembleDebug --stacktrace
+
+      - name: Build release APK
+        run: gradle :app:assembleRelease --stacktrace
+
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            app/build/reports/tests/
+            app/build/test-results/
+          if-no-files-found: warn
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: app/build/outputs/logs/
+          if-no-files-found: ignore
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chiroot-debug
+          path: app/build/outputs/apk/debug/*.apk
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chiroot-release
+          path: app/build/outputs/apk/release/*.apk
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download APK artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Chiroot-*
+          merge-multiple: true
+          path: dist
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: chiroot-v1.0
+          name: Chiroot v1.0
+          prerelease: true
+          body: |
+            Personal Chiroot APK (Yogyakarta trip build).
+
+            - `Chiroot-debug.apk` — debug build, installable as-is.
+            - `Chiroot-release.apk` — release build, signed in CI.
+
+            Built automatically from `main` by GitHub Actions.
+          files: dist/*.apk
