@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [ main ]
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Publish a downloadable prerelease with the APKs for this branch'
+        type: boolean
+        default: false
 
 jobs:
   build:
@@ -143,7 +148,11 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # main publishes the normal release; any branch can publish a downloadable
+    # prerelease on demand (workflow_dispatch + publish_release).
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -159,14 +168,14 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: chiroot-v1.0
-          name: Chiroot v1.0
+          tag_name: ${{ github.ref == 'refs/heads/main' && 'chiroot-v1.0' || format('chiroot-build-{0}', github.sha) }}
+          name: ${{ github.ref == 'refs/heads/main' && 'Chiroot v1.0' || format('Chiroot test build {0}', github.sha) }}
           prerelease: true
           body: |
             Personal Chiroot APK (Yogyakarta trip build).
 
-            - `Chiroot-debug.apk` — debug build, installable as-is.
+            - `Chiroot-debug.apk` — debug build, installable as-is (stable debug
+              key, so it installs over earlier debug builds).
             - `Chiroot-release.apk` — release build, signed in CI.
 
-            Built automatically from `main` by GitHub Actions.
-          files: dist/*.apk
+            Built from `${{ github.ref_name }}` at `${{ github.sha }}` by GitHub Actions.
