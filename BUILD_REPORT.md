@@ -77,6 +77,26 @@ Note: an earlier run failed at the test step with no retrievable logs (GitHub lo
 
 ## Changelog
 
+- **v4 — media notification / lock-screen widget (field report: "Tidak ada lagu
+  diputar", 00:00, generic star icon, controls out of sync):**
+  1. The bridge now reports position and duration as well, and takes the track
+     title/artist from the site's own now-playing metadata
+     (`navigator.mediaSession.metadata`, `#song-title`/`#artist-name`) instead of
+     the static `document.title`.
+  2. `MediaSession` metadata carries `METADATA_KEY_DURATION` + artwork, and
+     `PlaybackState` carries the real position, so the lock screen shows the real
+     length and a moving seek bar instead of 00:00.
+  3. Progress ticks are throttled to one report/second and do not rebuild the
+     notification; duration/track changes update it immediately.
+  4. "Tidak ada lagu diputar" is only used when nothing is loaded, never as the
+     artist fallback.
+  5. The generic 8-point star is replaced by the official Chiroot mark
+     (`drawable-*/ic_notification.png`, generated from `branding/favicon.png`)
+     and the official logo is used as notification large icon / session artwork
+     (`drawable-nodpi/ic_media_art.png`).
+  - Details and the device checklist: `MEDIA_WIDGET_FIX.md`. Status: automated
+    checks only — the rendered widget still needs a device run.
+
 - **v3 — "playback won't start" fix (field report: pressing Play does nothing,
   background playback dead):**
   1. `PlaybackService` no longer requests/abandons Android audio focus. The page's

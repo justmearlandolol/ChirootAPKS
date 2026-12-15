@@ -27,6 +27,8 @@ final class PlaybackStateTracker {
         final boolean nowPlaying;
         final String title;
         final String artist;
+        final long positionMs;
+        final long durationMs;
 
         MediaStateResult(boolean applied,
                          boolean acquireLocks,
@@ -35,7 +37,9 @@ final class PlaybackStateTracker {
                          boolean updateSessionAndNotification,
                          boolean nowPlaying,
                          String title,
-                         String artist) {
+                         String artist,
+                         long positionMs,
+                         long durationMs) {
             this.applied = applied;
             this.acquireLocks = acquireLocks;
             this.releaseLocks = releaseLocks;
@@ -44,6 +48,8 @@ final class PlaybackStateTracker {
             this.nowPlaying = nowPlaying;
             this.title = title;
             this.artist = artist;
+            this.positionMs = positionMs;
+            this.durationMs = durationMs;
         }
     }
 
@@ -53,6 +59,10 @@ final class PlaybackStateTracker {
     private String artist = "";
     private String pushedTitle = "";
     private String pushedArtist = "";
+    private long positionMs;
+    private long durationMs;
+    private long pushedPositionMs;
+    private long pushedDurationMs;
 
     /**
      * Handles a media-state report from the WebView bridge.
@@ -60,28 +70,50 @@ final class PlaybackStateTracker {
      * @param nowPlaying        whether media is actively playing
      * @param newTitle          current track title (nullable)
      * @param newArtist         current track artist (nullable)
+     * @param newPositionMs     current playback position in ms (0 = unknown)
+     * @param newDurationMs     track duration in ms (0 = unknown)
      * @param foregroundStarted whether the service is currently promoted
      */
     MediaStateResult onMediaState(boolean nowPlaying,
                                   String newTitle,
                                   String newArtist,
+                                  long newPositionMs,
+                                  long newDurationMs,
                                   boolean foregroundStarted) {
         title = newTitle == null ? "" : newTitle;
         artist = newArtist == null ? "" : newArtist;
+        long position = Math.max(0L, newPositionMs);
+        long duration = Math.max(0L, newDurationMs);
+
+        boolean stateUnchanged = nowPlaying == pushedPlaying
+                && title.equals(pushedTitle)
+                && artist.equals(pushedArtist);
+        boolean positionUnchanged = position == pushedPositionMs && duration == pushedDurationMs;
+        // Duration is metadata (lock-screen length), so it refreshes the session
+        // even when nothing else changed.
+        boolean durationChanged = duration != pushedDurationMs;
+
+        // While paused, a moved position changes nothing the user can see (the
+        // next play report carries the fresh position again).
+        if (!nowPlaying && stateUnchanged && !durationChanged) {
+            return new MediaStateResult(false, false, false, false, false,
+                    playing, title, artist, this.positionMs, this.durationMs);
+        }
 
         // Deduplicate identical reports, but always retry promoting to the
         // foreground while media is playing and promotion has not succeeded.
-        boolean unchanged = nowPlaying == pushedPlaying
-                && title.equals(pushedTitle)
-                && artist.equals(pushedArtist);
-        if (unchanged && (!nowPlaying || foregroundStarted)) {
-            return new MediaStateResult(false, false, false, false,
-                    false, playing, title, artist);
+        if (stateUnchanged && positionUnchanged && (!nowPlaying || foregroundStarted)) {
+            return new MediaStateResult(false, false, false, false, false,
+                    playing, title, artist, positionMs, durationMs);
         }
 
         pushedPlaying = nowPlaying;
         pushedTitle = title;
         pushedArtist = artist;
+        pushedPositionMs = position;
+        pushedDurationMs = duration;
+        positionMs = position;
+        durationMs = duration;
 
         boolean wasPlaying = playing;
         playing = nowPlaying;
@@ -89,24 +121,36 @@ final class PlaybackStateTracker {
         if (nowPlaying) {
             return new MediaStateResult(
                     true,
-                    !wasPlaying,   // acquire the wake/wifi locks on the transition
+                    !wasPlaying,                      // acquire the wake/wifi locks on the transition
                     false,
-                    true,
-                    true,
+                    true,                             // make sure the foreground service is up
+                    !stateUnchanged || durationChanged, // metadata changed -> refresh session
                     true,
                     title,
-                    artist);
+                    artist,
+                    position,
+                    duration);
         }
 
         return new MediaStateResult(
                 true,
                 false,
-                wasPlaying,        // release locks only if we were actually playing
+                wasPlaying,               // release locks only if we were actually playing
                 false,
-                foregroundStarted,
+                foregroundStarted && (!stateUnchanged || durationChanged),
                 false,
                 title,
-                artist);
+                artist,
+                position,
+                duration);
+    }
+
+    long getPositionMs() {
+        return positionMs;
+    }
+
+    long getDurationMs() {
+        return durationMs;
     }
 
     boolean isPlaying() {

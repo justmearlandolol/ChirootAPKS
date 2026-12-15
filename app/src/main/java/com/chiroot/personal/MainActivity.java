@@ -71,6 +71,8 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     private boolean lastPlaying;
     private String lastTitle = "";
     private String lastArtist = "";
+    private long lastPositionMs;
+    private long lastDurationMs;
 
     private PlaybackService playbackService;
     private boolean serviceBound;
@@ -84,7 +86,8 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
             playbackService = ((PlaybackService.LocalBinder) service).getService();
             serviceBound = true;
             playbackService.setCommandHandler(MainActivity.this);
-            playbackService.updateState(lastPlaying, lastTitle, lastArtist);
+            playbackService.updateState(lastPlaying, lastTitle, lastArtist,
+                    lastPositionMs, lastDurationMs);
         }
 
         @Override
@@ -403,12 +406,23 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
 
     private class MediaBridge {
         @android.webkit.JavascriptInterface
-        public void mediaState(boolean playing, String title, String artist) {
-            android.util.Log.d("Chiroot", "mediaState playing=" + playing);
+        public void mediaState(boolean playing, String title, String artist,
+                              double positionMs, double durationMs) {
+            final long position = sanitizeMillis(positionMs);
+            final long duration = sanitizeMillis(durationMs);
             runOnUiThread(() -> {
+                // Progress ticks arrive about once a second; only state changes
+                // are worth a log line.
+                if (playing != lastPlaying || duration != lastDurationMs) {
+                    android.util.Log.d("Chiroot", "mediaState playing=" + playing
+                            + " position=" + position + " duration=" + duration
+                            + " title=" + title + " artist=" + artist);
+                }
                 lastPlaying = playing;
                 lastTitle = title == null ? "" : title;
                 lastArtist = artist == null ? "" : artist;
+                lastPositionMs = position;
+                lastDurationMs = duration;
                 if (webView != null) {
                     webView.setKeepAwakeForAudio(playing && !isFinishing());
                     webView.setRendererPriorityPolicy(
@@ -419,10 +433,19 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
                     PlaybackService.ensureStarted(MainActivity.this);
                 }
                 if (serviceBound && playbackService != null) {
-                    playbackService.updateState(lastPlaying, lastTitle, lastArtist);
+                    playbackService.updateState(lastPlaying, lastTitle, lastArtist,
+                            lastPositionMs, lastDurationMs);
                 }
             });
         }
+    }
+
+    /** JS numbers arrive as doubles; clamp junk (NaN/Infinity/negative) to 0. */
+    private static long sanitizeMillis(double value) {
+        if (Double.isNaN(value) || Double.isInfinite(value) || value <= 0) {
+            return 0L;
+        }
+        return Math.min((long) value, 24L * 60L * 60L * 1000L);
     }
 
     private String loadAsset(String name) {

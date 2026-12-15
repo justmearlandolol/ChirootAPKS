@@ -186,6 +186,68 @@
     }, delayMs);
   }
 
+  /* The site renders the now-playing labels in #song-title / #artist-name and
+   * also mirrors them into navigator.mediaSession.metadata. Prefer the
+   * structured metadata, fall back to the visible labels, and only then to
+   * document.title (which is just "Chiroot" on most pages). */
+  function readTextById(id) {
+    try {
+      var node = document.getElementById(id);
+      if (!node) {
+        return '';
+      }
+      return String(node.textContent || '').replace(/\s+/g, ' ').trim();
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function trackInfo(el) {
+    if (el && !hasSource(el)) {
+      // Nothing is loaded yet: the site's labels show placeholders
+      // ("No record loaded" / "Tap + Add Music"), which must never become
+      // track metadata in the notification.
+      return { title: '', artist: '' };
+    }
+    var title = '';
+    var artist = '';
+    try {
+      var md = navigator.mediaSession && navigator.mediaSession.metadata;
+      if (md) {
+        if (md.title) {
+          title = String(md.title);
+        }
+        if (md.artist) {
+          artist = String(md.artist);
+        }
+      }
+    } catch (e1) { /* ignore */ }
+    if (!title) {
+      title = readTextById('song-title');
+    }
+    if (!artist) {
+      artist = readTextById('artist-name');
+    }
+    if (!title) {
+      title = String(document.title || '');
+    }
+    if (!artist && el) {
+      var label = el.getAttribute('title') || el.getAttribute('aria-label');
+      if (label) {
+        artist = String(label);
+      }
+    }
+    return { title: title, artist: artist };
+  }
+
+  function secondsToMs(value) {
+    var n = Number(value);
+    if (!isFinite(n) || n <= 0) {
+      return 0;
+    }
+    return Math.round(n * 1000);
+  }
+
   function report() {
     var native = getNative();
     if (!native) {
@@ -199,27 +261,28 @@
       var transitioning = !!el && !!el._switchingSource && intendedPlaying && !nativePauseActive;
       var awaitingAutoAdvance = !!endedGraceTimer && intendedPlaying && !nativePauseActive;
       var playing = activelyPlaying || transitioning || awaitingAutoAdvance;
-      var title = document.title || '';
-      var artist = '';
-      try {
-        if (navigator.mediaSession && navigator.mediaSession.metadata) {
-          var md = navigator.mediaSession.metadata;
-          if (md.title) {
-            title = String(md.title);
-          }
-          if (md.artist) {
-            artist = String(md.artist);
-          }
-        }
-      } catch (e1) { /* ignore */ }
-      if (!artist && el) {
-        var label = el.getAttribute('title') || el.getAttribute('aria-label');
-        if (label) {
-          artist = String(label);
-        }
-      }
-      native.mediaState(playing, String(title || ''), String(artist || ''));
+      var info = trackInfo(el);
+      // Position/duration drive the lock-screen seek bar and the notification
+      // progress; 0 means "unknown" (no source loaded yet).
+      var positionMs = el ? secondsToMs(el.currentTime) : 0;
+      var durationMs = el ? secondsToMs(el.duration) : 0;
+      native.mediaState(playing, String(info.title || ''), String(info.artist || ''),
+          positionMs, durationMs);
     } catch (e2) { /* ignore */ }
+  }
+
+  /* Progress ticks (timeupdate is the only steady source of position) must not
+   * flood the native side; one update a second is plenty for a seek bar. */
+  var PROGRESS_REPORT_INTERVAL_MS = 1000;
+  var lastProgressReportAt = 0;
+
+  function reportProgress() {
+    var now = Date.now();
+    if (now - lastProgressReportAt < PROGRESS_REPORT_INTERVAL_MS) {
+      return;
+    }
+    lastProgressReportAt = now;
+    report();
   }
 
   function isVisibleNode(n) {
@@ -490,6 +553,22 @@
       }
     }, true);
     doc.addEventListener('loadstart', function (ev) { onLoadStartEvent(ev.target); }, true);
+    // Position/duration changes -> keep the lock-screen seek bar in sync.
+    doc.addEventListener('timeupdate', function (ev) {
+      if (isTrackedMedia(ev.target)) {
+        reportProgress();
+      }
+    }, true);
+    doc.addEventListener('durationchange', function (ev) {
+      if (isTrackedMedia(ev.target)) {
+        report();
+      }
+    }, true);
+    doc.addEventListener('seeked', function (ev) {
+      if (isTrackedMedia(ev.target)) {
+        report();
+      }
+    }, true);
     doc.addEventListener('pause', function (ev) { onPauseEvent(ev.target); }, true);
     doc.addEventListener('ended', function (ev) { onEndedEvent(ev.target); }, true);
   }

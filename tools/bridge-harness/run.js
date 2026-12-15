@@ -99,6 +99,14 @@ function createDocument() {
   const audio = new Element('AUDIO', { id: 'audio' });
   nodes.set('audio', audio);
 
+  // The site's own now-playing labels (Main.html: #song-title / #artist-name).
+  const songTitle = new Element('H1', { id: 'song-title' });
+  const artistName = new Element('P', { id: 'artist-name' });
+  songTitle.textContent = 'No record loaded';
+  artistName.textContent = 'Tap + Add Music';
+  nodes.set('song-title', songTitle);
+  nodes.set('artist-name', artistName);
+
   /* Media element semantics: play() on an element with no source rejects (as
      browsers do, NotSupportedError), and play/pause bubble to the document's
      capturing listeners the way media events do in Chromium. */
@@ -154,15 +162,15 @@ function createDocument() {
     },
   };
 
-  return { doc, audio, nodes };
+  return { doc, audio, nodes, songTitle, artistName };
 }
 
 /* ------------------------------------------------------- site model -------- */
 
-function createSite(doc, audio, native) {
+function createSite(doc, audio, native, labels, navigator) {
   const tracks = [
-    { id: 'day-1', title: 'Day 1' },
-    { id: 'hymn-for-the-weekend', title: 'Hymn for the Weekend' },
+    { id: 'day-1', title: 'Day 1', artist: 'Honne', duration: 214.5 },
+    { id: 'hymn-for-the-weekend', title: 'Hymn for the Weekend', artist: 'Coldplay', duration: 258.0 },
   ];
   const state = { index: 0, isPlaying: false, toast: '', loads: 0 };
 
@@ -178,6 +186,17 @@ function createSite(doc, audio, native) {
     audio.setAttribute('src', src);
     audio.currentTime = 0;
     Promise.resolve().then(() => setTimeout(() => { audio._switchingSource = false; }, 60));
+  }
+
+  /* Main.html updates #song-title / #artist-name and navigator.mediaSession
+     .metadata when a track is loaded - the bridge reads exactly these. */
+  function publishTrackInfo(track) {
+    labels.songTitle.textContent = track.title;
+    labels.artistName.textContent = track.artist;
+    audio.duration = track.duration;
+    if (navigator) {
+      navigator.mediaSession.metadata = { title: track.title, artist: track.artist, album: 'Chiroot' };
+    }
   }
 
   function play() {
@@ -203,8 +222,11 @@ function createSite(doc, audio, native) {
   function loadTrack(index, autoPlay) {
     state.index = ((index % tracks.length) + tracks.length) % tracks.length;
     state.loads++;
-    setAudioSource('https://www.chiroot.my.id/audio/' + tracks[state.index].id + '.mp3');
-    doc.title = tracks[state.index].title;
+    const track = tracks[state.index];
+    setAudioSource('https://www.chiroot.my.id/audio/' + track.id + '.mp3');
+    publishTrackInfo(track);
+    // Main.html keeps document.title static ("Chiroot") - it is never the track.
+    doc.title = 'Chiroot';
     if (autoPlay) {
       play();
     }
@@ -220,7 +242,10 @@ function createSite(doc, audio, native) {
   buttons['btn-stop'].onclick = pause;
 
   const window = {
-    ChirootNative: { mediaState: (playing, title, artist) => native.push({ playing, title, artist }) },
+    ChirootNative: {
+      mediaState: (playing, title, artist, positionMs, durationMs) =>
+        native.push({ playing, title, artist, positionMs, durationMs }),
+    },
     __chirootPlayerNav: {
       next: nextTrack,
       prev: prevTrack,
@@ -250,15 +275,16 @@ function loadBridge() {
 }
 
 function boot(options) {
-  const { doc, audio, nodes } = createDocument();
+  const { doc, audio, nodes, songTitle, artistName } = createDocument();
   const reports = [];
-  const site = createSite(doc, audio, reports);
+  const navigator = { mediaSession: { metadata: null } };
+  const site = createSite(doc, audio, reports, { songTitle, artistName }, navigator);
   site.installControls(nodes);
 
   const sandbox = {
     window: site.window,
     document: doc,
-    navigator: { mediaSession: null },
+    navigator,
     setTimeout,
     clearTimeout,
     KeyboardEvent: function KeyboardEvent(type, init) {
@@ -434,14 +460,57 @@ async function scenarioTransport() {
 }
 
 async function scenarioTrackMetadata() {
-  console.log('\n10) Track metadata reaches the notification');
+  console.log('\n10) Track metadata and progress reach the notification');
   const t = boot();
   await sleep(50);
   t.site.loadTrack(1, true);
   await sleep(300);
+
   const last = t.reports[t.reports.length - 1];
   ok(last && last.title === 'Hymn for the Weekend',
     'native service received the track title', JSON.stringify(last));
+  ok(last && last.artist === 'Coldplay',
+    'native service received the artist', JSON.stringify(last));
+  ok(last && last.durationMs === 258000,
+    'native service received the track duration (lock-screen seek bar)',
+    JSON.stringify(last));
+  ok(last && last.title !== 'Chiroot',
+    'the static document.title is never used as the track title');
+
+  console.log('\n11) Progress ticks keep the seek bar moving, without flooding');
+  t.audio.currentTime = 10;
+  t.doc.fire('timeupdate', t.audio);
+  await sleep(30);
+  const afterSeek = t.reports[t.reports.length - 1];
+  ok(afterSeek && afterSeek.positionMs === 10000,
+    'position is reported while playing', JSON.stringify(afterSeek));
+
+  const before = t.reports.length;
+  for (let i = 1; i <= 6; i++) {          // 6 ticks inside one second
+    t.audio.currentTime = 10 + i * 0.1;
+    t.doc.fire('timeupdate', t.audio);
+  }
+  await sleep(50);
+  ok(t.reports.length - before <= 1,
+    'rapid ticks are throttled to at most one report',
+    (t.reports.length - before) + ' reports');
+
+  await sleep(1100);
+  t.audio.currentTime = 30;
+  t.doc.fire('timeupdate', t.audio);
+  await sleep(50);
+  const later = t.reports[t.reports.length - 1];
+  ok(later && later.positionMs === 30000,
+    'a later tick reports the new position', JSON.stringify(later));
+
+  console.log('\n12) Nothing loaded: no placeholder metadata');
+  const empty = boot();
+  await sleep(80);
+  const idle = empty.reports[empty.reports.length - 1];
+  ok(idle && idle.title === '' && idle.artist === '',
+    'placeholder labels ("No record loaded") are not sent as metadata',
+    JSON.stringify(idle));
+  ok(idle && idle.durationMs === 0, 'unknown duration is reported as 0');
 }
 
 /* --------------------------------------------------------------- main ----- */

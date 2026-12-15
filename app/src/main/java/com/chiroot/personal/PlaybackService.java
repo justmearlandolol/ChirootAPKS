@@ -10,6 +10,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
 import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
@@ -95,6 +97,7 @@ public class PlaybackService extends Service {
     private PowerManager.WakeLock wakeLock;
     private android.net.wifi.WifiManager.WifiLock wifiLock;
     private MediaSession mediaSession;
+    private Bitmap artwork;
 
     private CommandHandler commandHandler;
     private boolean foregroundStarted;
@@ -205,13 +208,51 @@ public class PlaybackService extends Service {
     }
 
     private PlaybackState buildPlaybackState(int state) {
+        // The page reports position/duration; without them the lock screen can
+        // only show 00:00 (the bug this replaces). MediaSession extrapolates the
+        // position itself from the speed and the update timestamp.
+        long position = stateTracker.getPositionMs();
         return new PlaybackState.Builder()
                 .setActions(SUPPORTED_ACTIONS)
                 .setState(state,
-                        PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                        position,
                         state == PlaybackState.STATE_PLAYING ? 1f : 0f,
                         SystemClock.elapsedRealtime())
                 .build();
+    }
+
+    /**
+     * Official Chiroot logo, used as the notification large icon and as the
+     * MediaSession artwork (lock screen / Android 13 media player, Bluetooth
+     * displays). It is a real bitmap on purpose: {@code R.mipmap.ic_launcher} is
+     * an adaptive-icon XML on API 26+, which BitmapFactory cannot decode.
+     */
+    private Bitmap artwork() {
+        if (artwork == null) {
+            try {
+                artwork = BitmapFactory.decodeResource(getResources(), R.drawable.ic_media_art);
+            } catch (RuntimeException e) {
+                Log.w(TAG, "artwork unavailable: " + e.getClass().getSimpleName());
+            }
+        }
+        return artwork;
+    }
+
+    private MediaMetadata buildMetadata(PlaybackStateTracker.MediaStateResult result) {
+        String title = result.title.isEmpty()
+                ? getString(R.string.notification_title) : result.title;
+        MediaMetadata.Builder builder = new MediaMetadata.Builder()
+                .putString(MediaMetadata.METADATA_KEY_TITLE, title)
+                .putString(MediaMetadata.METADATA_KEY_ARTIST, result.artist)
+                .putString(MediaMetadata.METADATA_KEY_ALBUM, getString(R.string.notification_title))
+                .putLong(MediaMetadata.METADATA_KEY_DURATION, result.durationMs);
+        Bitmap art = artwork();
+        if (art != null) {
+            builder.putBitmap(MediaMetadata.METADATA_KEY_ART, art)
+                    .putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, art)
+                    .putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, art);
+        }
+        return builder.build();
     }
 
     // ---------------------------------------------------------------- binding
@@ -263,9 +304,10 @@ public class PlaybackService extends Service {
     // -------------------------------------------------------- state from page
 
     /** Called (on the main thread) whenever the page reports playback state. */
-    public void updateState(boolean nowPlaying, String newTitle, String newArtist) {
-        PlaybackStateTracker.MediaStateResult result =
-                stateTracker.onMediaState(nowPlaying, newTitle, newArtist, foregroundStarted);
+    public void updateState(boolean nowPlaying, String newTitle, String newArtist,
+                            long positionMs, long durationMs) {
+        PlaybackStateTracker.MediaStateResult result = stateTracker.onMediaState(
+                nowPlaying, newTitle, newArtist, positionMs, durationMs, foregroundStarted);
         if (!result.applied) {
             return;
         }
@@ -275,12 +317,11 @@ public class PlaybackService extends Service {
                 acquireLocks();
                 registerNoisyReceiver();
             }
-            mediaSession.setMetadata(new MediaMetadata.Builder()
-                    .putString(MediaMetadata.METADATA_KEY_TITLE,
-                            result.title.isEmpty() ? getString(R.string.notification_title) : result.title)
-                    .putString(MediaMetadata.METADATA_KEY_ARTIST,
-                            result.artist.isEmpty() ? getString(R.string.notification_idle) : result.artist)
-                    .build());
+            if (result.updateSessionAndNotification) {
+                mediaSession.setMetadata(buildMetadata(result));
+            }
+            // Position/duration are pushed on every report so the lock-screen
+            // seek bar tracks the page instead of sitting at 00:00.
             mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PLAYING));
             mediaSession.setActive(true);
             ensureForeground(false);
@@ -288,6 +329,9 @@ public class PlaybackService extends Service {
             if (result.releaseLocks) {
                 releaseLocks();
                 unregisterNoisyReceiver();
+            }
+            if (result.updateSessionAndNotification) {
+                mediaSession.setMetadata(buildMetadata(result));
             }
             if (foregroundStarted) {
                 mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED));
@@ -462,10 +506,18 @@ public class PlaybackService extends Service {
         boolean showPause = stateTracker.isPlaying();
         String currentTitle = stateTracker.getTitle();
         String currentArtist = stateTracker.getArtist();
+        // "Tidak ada lagu diputar" is only right when nothing is loaded at all;
+        // a playing track with an unknown artist must not print it.
+        String contentTitle = currentTitle.isEmpty()
+                ? getString(R.string.notification_title) : currentTitle;
+        String contentText = currentArtist.isEmpty()
+                ? (currentTitle.isEmpty() ? getString(R.string.notification_idle) : "")
+                : currentArtist;
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(currentTitle.isEmpty() ? getString(R.string.notification_title) : currentTitle)
-                .setContentText(currentArtist.isEmpty() ? getString(R.string.notification_idle) : currentArtist)
+                .setLargeIcon(artwork())
+                .setContentTitle(contentTitle)
+                .setContentText(contentText)
                 .setContentIntent(openAppIntent())
                 .setOngoing(showPause)
                 .setOnlyAlertOnce(true)
