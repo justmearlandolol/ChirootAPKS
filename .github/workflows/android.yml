@@ -166,16 +166,31 @@ jobs:
           path: dist
 
       - name: Publish release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: ${{ github.ref == 'refs/heads/main' && 'chiroot-v1.0' || format('chiroot-build-{0}', github.sha) }}
-          name: ${{ github.ref == 'refs/heads/main' && 'Chiroot v1.0' || format('Chiroot test build {0}', github.sha) }}
-          prerelease: true
-          body: |
-            Personal Chiroot APK (Yogyakarta trip build).
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ github.ref == 'refs/heads/main' && 'chiroot-v1.0' || format('chiroot-build-{0}', github.sha) }}
+          RELEASE_TITLE: ${{ github.ref == 'refs/heads/main' && 'Chiroot v1.0' || format('Chiroot test build {0}', github.sha) }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "APK files downloaded:"
+          find dist -name '*.apk' -print
+          mapfile -t APKS < <(find dist -name '*.apk' -print | sort)
+          if [ "${#APKS[@]}" -eq 0 ]; then
+            echo "No APK artifacts were downloaded; refusing to publish an empty release." >&2
+            exit 1
+          fi
+          # Idempotent: re-running for the same commit replaces the assets.
+          gh release delete "$TAG_NAME" --yes --cleanup-tag >/dev/null 2>&1 || true
+          gh release create "$TAG_NAME" "${APKS[@]}" \
+            --prerelease \
+            --title "$RELEASE_TITLE" \
+            --notes "Personal Chiroot APK (Yogyakarta trip build).
 
-            - `Chiroot-debug.apk` — debug build, installable as-is (stable debug
-              key, so it installs over earlier debug builds).
-            - `Chiroot-release.apk` — release build, signed in CI.
+          - \`Chiroot-debug.apk\` - debug build, installable as-is (stable debug key, installs over earlier debug builds).
+          - \`Chiroot-release.apk\` - release build, signed with the CI key.
 
-            Built from `${{ github.ref_name }}` at `${{ github.sha }}` by GitHub Actions.
+          Built from \`$BRANCH_NAME\` at \`$COMMIT_SHA\` by GitHub Actions."
+          echo "Published assets:"
+          gh release view "$TAG_NAME" --json assets --jq '.assets[] | "\(.name) (\(.size) bytes)"'
