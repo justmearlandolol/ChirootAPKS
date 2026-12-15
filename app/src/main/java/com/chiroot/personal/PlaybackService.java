@@ -243,9 +243,13 @@ public class PlaybackService extends Service {
                 ? getString(R.string.notification_title) : result.title;
         MediaMetadata.Builder builder = new MediaMetadata.Builder()
                 .putString(MediaMetadata.METADATA_KEY_TITLE, title)
-                .putString(MediaMetadata.METADATA_KEY_ARTIST, result.artist)
                 .putString(MediaMetadata.METADATA_KEY_ALBUM, getString(R.string.notification_title))
                 .putLong(MediaMetadata.METADATA_KEY_DURATION, result.durationMs);
+        // Only publish the artist when the page actually knows it, so the widget
+        // never shows an empty line instead of the track name.
+        if (!result.artist.isEmpty()) {
+            builder.putString(MediaMetadata.METADATA_KEY_ARTIST, result.artist);
+        }
         Bitmap art = artwork();
         if (art != null) {
             builder.putBitmap(MediaMetadata.METADATA_KEY_ART, art)
