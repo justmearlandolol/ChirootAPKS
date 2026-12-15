@@ -91,16 +91,25 @@ public class PlaybackStateTrackerTest {
     }
 
     @Test
-    public void stalePauseWithoutPriorPlayDoesNotReleaseLocks() {
+    public void pauseBeforeAnyPlayNeverReleasesLocks() {
         PlaybackStateTracker tracker = new PlaybackStateTracker();
 
+        // A page can report "paused" before it ever played (page load, track
+        // switch). No locks are held yet, so nothing may be released.
         PlaybackStateTracker.MediaStateResult res =
-                tracker.onMediaState(false, "", "", false);
+                tracker.onMediaState(false, "Day 1", "Honne", false);
 
         assertTrue(res.applied);
         assertFalse(res.releaseLocks);
+        assertFalse(res.acquireLocks);
         assertFalse(res.ensureForeground);
         assertFalse(res.nowPlaying);
+
+        // The very first report of the session is remembered, so a byte-for-byte
+        // identical repeat is deduplicated.
+        PlaybackStateTracker.MediaStateResult repeat =
+                tracker.onMediaState(false, "Day 1", "Honne", false);
+        assertFalse(repeat.applied);
     }
 
     @Test
