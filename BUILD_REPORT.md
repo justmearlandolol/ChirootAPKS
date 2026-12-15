@@ -25,7 +25,7 @@ Runner: **GitHub Actions** — run [`49595255075`](https://github.com/justmearla
 |---|---|
 | `gradle :app:testDebugUnitTest` — `TrustedOriginsTest` | **PASS — 15/15 tests** (trusted hosts, OAuth/Supabase hosts, lookalike-domain rejection, scheme rejection, HTTP→HTTPS upgrade, case/trailing-dot normalization) |
 | `gradle :app:assembleDebug` | **PASS** → `Chiroot-debug.apk` (139,312 bytes) |
-| `gradle :app:assembleRelease` (signed) | **PASS** → `Chiroot-release.apk` (173,647 bytes) |
+| `gradle :app:assembleRelease` | **PASS** → `app-release-unsigned.apk` (**unsigned**: Gradle declares no `signingConfig`; use `Chiroot-debug.apk` to install) |
 | Secret scan of repo (JWT/OAuth secrets/private keys) | **PASS — none found** |
 | Icon asset verification (scripted) | **PASS — all densities correct size/RGBA/transparent corners, adaptive foreground pixel-identical to a clean composite of the source logo, source file unchanged** |
 

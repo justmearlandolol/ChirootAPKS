@@ -27,11 +27,13 @@ Honest list of what this personal build does **not** do or has **not** proven.
    that browser’s cookie jar. After confirming, sign in once inside the APK;
    the session then persists in the WebView.
 
-5. **Release APK signing key.** CI signs with an ephemeral key unless the
-   repository secret `KEYSTORE_BASE64` (+ `KEYSTORE_PASSWORD`, `KEY_ALIAS`,
-   `KEY_PASSWORD`) is configured. With the ephemeral key, installing a future
-   build over an old one requires uninstall/reinstall (signature mismatch).
-   Set the secret keystore for stable update-in-place.
+5. **APK signing.** `app/build.gradle` declares no `signingConfig`, so CI's
+   `app-release-unsigned.apk` is **not signed and not installable as-is**. The
+   downloadable **`Chiroot-debug.apk`** is the installable build: it is signed
+   with the standard Android debug key, which is stable across builds, so it
+   installs over earlier debug builds. (The `Configure APK signing` CI step only
+   exports keystore environment variables; wiring them into a `signingConfig` is
+   still to do.)
 
 6. **Third-party cookies are enabled.** Required for the Supabase auth
    iframe/callback flow; broader than a strict first-party-only configuration.

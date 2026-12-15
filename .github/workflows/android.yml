@@ -163,7 +163,18 @@ jobs:
         run: |
           set -euo pipefail
           ls -l app/build/outputs/apk/debug app/build/outputs/apk/release
-          APKS=(app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk)
+          mkdir -p "$RUNNER_TEMP/dist"
+          install -m 644 app/build/outputs/apk/debug/app-debug.apk \
+            "$RUNNER_TEMP/dist/Chiroot-debug.apk"
+          if [ -f app/build/outputs/apk/release/app-release.apk ]; then
+            install -m 644 app/build/outputs/apk/release/app-release.apk \
+              "$RUNNER_TEMP/dist/Chiroot-release.apk"
+          fi
+          if [ -f app/build/outputs/apk/release/app-release-unsigned.apk ]; then
+            install -m 644 app/build/outputs/apk/release/app-release-unsigned.apk \
+              "$RUNNER_TEMP/dist/Chiroot-release-unsigned.apk"
+          fi
+          APKS=("$RUNNER_TEMP"/dist/*.apk)
           for apk in "${APKS[@]}"; do
             if [ ! -f "$apk" ]; then
               echo "Missing APK: $apk" >&2
@@ -177,8 +188,8 @@ jobs:
             --title "$RELEASE_TITLE" \
             --notes "Personal Chiroot APK (Yogyakarta trip build).
 
-          - \`Chiroot-debug.apk\` - debug build, installable as-is (stable debug key, installs over earlier debug builds).
-          - \`Chiroot-release.apk\` - release build, signed with the CI key.
+          - \`Chiroot-debug.apk\` - **the installable build** (debug-signed; installs over earlier debug builds).
+          - \`Chiroot-release-unsigned.apk\` - release build, *not* signed (Gradle has no signing config), so it is not installable as-is.
 
           Built from \`$BRANCH_NAME\` at \`$COMMIT_SHA\` by GitHub Actions."
           echo "Published assets:"
