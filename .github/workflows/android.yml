@@ -16,6 +16,8 @@ jobs:
   build:
     name: Test, debug & release APK
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout
@@ -145,27 +147,13 @@ jobs:
           name: Chiroot-release
           path: app/build/outputs/apk/release/*.apk
 
-  release:
-    name: Publish GitHub Release
-    needs: build
-    # main publishes the normal release; any branch can publish a downloadable
-    # prerelease on demand (workflow_dispatch + publish_release).
-    if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main')
-      || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-
-    steps:
-      - name: Download APK artifacts
-        uses: actions/download-artifact@v4
-        with:
-          pattern: Chiroot-*
-          merge-multiple: true
-          path: dist
-
-      - name: Publish release
+      # main publishes the normal release; any branch can publish a downloadable
+      # prerelease on demand: gh workflow run android.yml --ref <branch> \
+      #   -f publish_release=true
+      - name: Publish APKs as a release
+        if: >-
+          (github.event_name == 'push' && github.ref == 'refs/heads/main')
+          || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref == 'refs/heads/main' && 'chiroot-v1.0' || format('chiroot-build-{0}', github.sha) }}
@@ -174,13 +162,14 @@ jobs:
           COMMIT_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          echo "APK files downloaded:"
-          find dist -name '*.apk' -print
-          mapfile -t APKS < <(find dist -name '*.apk' -print | sort)
-          if [ "${#APKS[@]}" -eq 0 ]; then
-            echo "No APK artifacts were downloaded; refusing to publish an empty release." >&2
-            exit 1
-          fi
+          ls -l app/build/outputs/apk/debug app/build/outputs/apk/release
+          APKS=(app/build/outputs/apk/debug/*.apk app/build/outputs/apk/release/*.apk)
+          for apk in "${APKS[@]}"; do
+            if [ ! -f "$apk" ]; then
+              echo "Missing APK: $apk" >&2
+              exit 1
+            fi
+          done
           # Idempotent: re-running for the same commit replaces the assets.
           gh release delete "$TAG_NAME" --yes --cleanup-tag >/dev/null 2>&1 || true
           gh release create "$TAG_NAME" "${APKS[@]}" \
@@ -193,4 +182,4 @@ jobs:
 
           Built from \`$BRANCH_NAME\` at \`$COMMIT_SHA\` by GitHub Actions."
           echo "Published assets:"
-          gh release view "$TAG_NAME" --json assets --jq '.assets[] | "\(.name) (\(.size) bytes)"'
+          gh release view "$TAG_NAME" --json assets --jq '.assets[] | "\(.name) (\(.size) bytes) \(.url)"'
