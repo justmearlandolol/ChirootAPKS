@@ -75,6 +75,23 @@ Note: an earlier run failed at the test step with no retrievable logs (GitHub lo
 ## Main Merge: Blocked  *(required manual device tests not yet performed)*
 ## Release Apk: Available  *(GitHub Actions artifacts `Chiroot-debug` / `Chiroot-release`; GitHub Release publishes automatically once merged to `main`)*
 
+## Changelog
+
+- **v2 — background playback hardening (after field report: “audio stops when
+  the screen is off, cannot resume while off”):**
+  1. `mediabridge.js` no longer treats a low `readyState` (buffer underrun
+     while screen off) as “paused” — that false report used to release the wake
+     lock and cascade into a forced stop.
+  2. Auto-resume when media gets paused while the document is hidden (site
+     visibility handlers); pauses from the app’s own notification/lock-screen
+     controls set a suppression flag and are always respected.
+  3. `WifiLock` (high-performance mode) held only during playback so WiFi
+     power-save cannot starve the stream after screen-off.
+  4. Same-origin iframe scanning for embedded players; state reports deduped;
+     foreground-service start retried on every report until it succeeds;
+     `onStop()` re-syncs playback state before the screen goes off.
+  - Status of these fixes: **NOT VERIFIED on device yet** — awaiting retest.
+
 ## Merge decision
 
 **BLOCKED.** All automated checks pass and the code review of the diff shows only project-related changes with no secrets, but the project rules forbid merging until the manual device test list above is genuinely verified. The pull request stays open on `arena/546f0e45-chirootapks` awaiting device testing.

@@ -397,6 +397,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     private class MediaBridge {
         @android.webkit.JavascriptInterface
         public void mediaState(boolean playing, String title, String artist) {
+            android.util.Log.d("Chiroot", "mediaState playing=" + playing);
             runOnUiThread(() -> {
                 lastPlaying = playing;
                 lastTitle = title == null ? "" : title;
@@ -475,6 +476,17 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
         // Persist cookies promptly; DOM storage (Supabase session) is written
         // by WebView itself. Nothing is ever cleared here.
         CookieManager.getInstance().flush();
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        // Re-sync playback truth right before the app leaves the foreground so
+        // the service/wake lock reflect the real media state while the screen
+        // is off (the page answers while hidden).
+        if (webView != null) {
+            queryMediaState();
+        }
     }
 
     @Override

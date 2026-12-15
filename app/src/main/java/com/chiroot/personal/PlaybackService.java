@@ -78,6 +78,13 @@ public class PlaybackService extends Service {
     private String title = "";
     private String artist = "";
     private Runnable pendingStop;
+
+    // Last state actually pushed to the notification/session (dedupe + retry).
+    private boolean pushedPlaying;
+    private String pushedTitle = "";
+    private String pushedArtist = "";
+
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
     private final AudioManager.OnAudioFocusChangeListener focusListener =
             this::onAudioFocusChange;
 
@@ -138,6 +145,24 @@ public class PlaybackService extends Service {
 
         wakeLock = powerManager().newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Chiroot:playback");
         wakeLock.setReferenceCounted(false);
+
+        // Keep WiFi out of power-save while streaming so the buffer does not
+        // run dry when the screen turns off (held only while playing).
+        try {
+            android.net.wifi.WifiManager wifiManager =
+                    (android.net.wifi.WifiManager) getApplicationContext()
+                            .getSystemService(Context.WIFI_SERVICE);
+            if (wifiManager != null) {
+                @SuppressWarnings("deprecation")
+                android.net.wifi.WifiManager.WifiLock lock = wifiManager.createWifiLock(
+                        android.net.wifi.WifiManager.WIFI_MODE_FULL_HIGH_PERF,
+                        "Chiroot:stream");
+                lock.setReferenceCounted(false);
+                wifiLock = lock;
+            }
+        } catch (RuntimeException e) {
+            Log.w(TAG, "WifiLock unavailable: " + e.getClass().getSimpleName());
+        }
 
         AudioAttributes attrs = new AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -200,16 +225,31 @@ public class PlaybackService extends Service {
 
     /** Called (on the main thread) whenever the page reports playback state. */
     public void updateState(boolean nowPlaying, String newTitle, String newArtist) {
-        boolean wasPlaying = playing;
-        playing = nowPlaying;
         title = newTitle == null ? "" : newTitle;
         artist = newArtist == null ? "" : newArtist;
+
+        // Deduplicate identical reports, but never skip a retry of a failed
+        // foreground start while we believe audio is playing.
+        boolean unchanged = nowPlaying == pushedPlaying
+                && title.equals(pushedTitle) && artist.equals(pushedArtist);
+        if (unchanged && (!nowPlaying || foregroundStarted)) {
+            return;
+        }
+        pushedPlaying = nowPlaying;
+        pushedTitle = title;
+        pushedArtist = artist;
+
+        boolean wasPlaying = playing;
+        playing = nowPlaying;
 
         if (nowPlaying) {
             if (!wasPlaying) {
                 requestAudioFocus();
                 if (!wakeLock.isHeld()) {
                     wakeLock.acquire();
+                }
+                if (wifiLock != null && !wifiLock.isHeld()) {
+                    wifiLock.acquire();
                 }
                 resumeOnFocusGain = false;
             }
@@ -238,6 +278,9 @@ public class PlaybackService extends Service {
             }
             if (wakeLock.isHeld()) {
                 wakeLock.release();
+            }
+            if (wifiLock != null && wifiLock.isHeld()) {
+                wifiLock.release();
             }
             if (foregroundStarted) {
                 mediaSession.setPlaybackState(new PlaybackState.Builder()
@@ -270,10 +313,13 @@ public class PlaybackService extends Service {
         try {
             startForeground(NOTIFICATION_ID, buildNotification());
             foregroundStarted = true;
+            Log.i(TAG, "foreground service started (media notification active)");
         } catch (RuntimeException e) {
             // Should not happen (first play always comes from a visible UI),
-            // but never crash the app over a notification.
-            Log.w(TAG, "startForeground failed: " + e.getClass().getSimpleName());
+            // but never crash the app over a notification. updateState() will
+            // retry on the next state report.
+            Log.e(TAG, "startForeground failed: " + e.getClass().getSimpleName()
+                    + ": " + e.getMessage());
         }
     }
 
@@ -416,6 +462,9 @@ public class PlaybackService extends Service {
         cancelPendingStop();
         if (wakeLock != null && wakeLock.isHeld()) {
             wakeLock.release();
+        }
+        if (wifiLock != null && wifiLock.isHeld()) {
+            wifiLock.release();
         }
         abandonAudioFocus();
         if (mediaSession != null) {

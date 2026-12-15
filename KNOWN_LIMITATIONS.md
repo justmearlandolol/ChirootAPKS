@@ -48,6 +48,13 @@ Honest list of what this personal build does **not** do or has **not** proven.
    throttling by the WebView may delay cosmetic title updates; audio itself is
    unaffected.
 
+9a. **Screen-off pause auto-resume is best-effort.** If the site (or anything
+   else) pauses the player while the screen is off, the bridge resumes it
+   automatically (bounded retries). Pauses issued from the app's own
+   notification/lock-screen controls are suppressed from auto-resume and are
+   always respected. If the site intentionally implements "pause when app
+   hidden" logic that fights back, audio may still stop — report this if seen.
+
 10. **Cleartext HTTP is blocked app-wide** (`usesCleartextTraffic=false`); any
     non-HTTPS navigation is upgraded (Chiroot hosts) or opened outside the
     WebView.
