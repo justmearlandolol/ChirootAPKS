@@ -10,6 +10,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.media.AudioAttributes;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -169,7 +170,12 @@ public class PlaybackService extends Service {
         });
         // Volume keys raised/lowered by the media session target the music
         // stream (no focus involvement: the stream is simply played to).
-        mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
+        // Note: this is not an audio-focus request - it only declares which
+        // attributes the system should use for local playback control.
+        mediaSession.setPlaybackToLocal(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                .build());
         mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED));
 
         wakeLock = powerManager().newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Chiroot:playback");
