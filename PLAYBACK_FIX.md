@@ -116,11 +116,11 @@ is a no-op rejection; the notification's Play button did nothing on a fresh page
 
 ```
 $ node tools/bridge-harness/run.js
-27/27 checks passed
+31/31 checks passed
 
-# the same harness against the pre-fix bridge (git show HEAD~1:…/mediabridge.js):
+# the same harness against the pre-fix bridge (git show <pre-fix>:…/mediabridge.js):
 $ CHIROOT_BRIDGE=/tmp/mediabridge-before.js node tools/bridge-harness/run.js
-21/27 checks passed
+21/27 checks passed        # 6 regressions, incl.:
   FAIL  the page's own isPlaying flag is true (UI in sync)
   FAIL  Play without a source does something visible instead of failing silently
   FAIL  the page's isPlaying flag was reset (raw element pause used to leave it true)
@@ -133,14 +133,21 @@ The four harness cases that fail on the old bridge are the user-visible bugs:
 "Play does nothing", "Play again after a pause does nothing", and background
 auto-resume leaving the page confused.
 
-### Performed in CI
+### Performed in CI (GitHub Actions, `Android CI`)
 
-* `gradle :app:testDebugUnitTest` (tracker + guard + origin tests)
-* `node tools/bridge-harness/run.js`
-* `gradle :app:assembleDebug` and `:app:assembleRelease`
+Run [`49661193638`](https://github.com/justmearlandolol/ChirootAPKS/actions/runs/49661193638)
+on `arena/78df30cc-chirootapks` — conclusion **success**:
 
-See the workflow run attached to the branch/PR for the actual result of this
-commit.
+| Step | Result |
+|---|---|
+| `gradle :app:testDebugUnitTest` (tracker, regression guards, trusted origins) | **PASS** |
+| `node tools/bridge-harness/run.js` | **PASS** |
+| `gradle :app:assembleDebug` | **PASS** (`Chiroot-debug` artifact) |
+| `gradle :app:assembleRelease` | **PASS** (`Chiroot-release` artifact) |
+
+Earlier runs of this branch caught two real problems before merge - a wrong
+`MediaSession.setPlaybackToLocal` signature (compile) and one wrong tracker-test
+expectation - both fixed and re-run green.
 
 ---
 

@@ -325,22 +325,29 @@
     return clickByLabel(/(play|putar|mainkan|\u25b6)/i);
   }
 
-  /* Pauses through the page's player so its isPlaying flag flips too. */
+  /* Pauses through the page's player so its isPlaying flag flips too.
+   * Never toggles a player that is already stopped - the page's control is a
+   * toggle, so an unconditional toggle would START music on a duplicate pause. */
   function requestSitePause(el) {
+    if (!el) {
+      return false;            // no media element: caller may try a label click
+    }
+    if (el.paused || el.ended) {
+      return true;             // already paused: nothing to do, do not toggle
+    }
     var nav = sitePlayerNav();
     if (nav) {
       try {
-        nav.togglePlay();   // element is playing here, so this pauses
+        nav.togglePlay();      // element is playing here, so this pauses
         return true;
       } catch (e) { /* fall through */ }
     }
-    if (el && !el.paused) {
-      try {
-        el.pause();
-        return true;
-      } catch (e2) { /* fall through */ }
+    try {
+      el.pause();
+      return true;
+    } catch (e2) {
+      return false;
     }
-    return false;
   }
 
   function tryPlay() {

@@ -379,6 +379,28 @@ async function scenarioBackground() {
   ok(last && last.playing === false, 'native service was told playing=false', JSON.stringify(last));
 }
 
+async function scenarioIdempotentCommands() {
+  console.log('\n8) Duplicate transport commands must not flip playback');
+  const t = boot();
+  await sleep(50);
+  t.site.loadTrack(0, false);      // loaded, paused
+  await sleep(100);
+
+  t.control('pause');              // e.g. a second Pause tap on the lock screen
+  await sleep(300);
+  ok(t.audio.paused === true, 'pause on an already-paused page keeps it paused',
+    'the page toggle started music instead');
+  ok(t.site.state.isPlaying === false, "page isPlaying stayed false");
+
+  t.control('play');
+  await sleep(300);
+  t.control('play');               // duplicate Play while already playing
+  await sleep(300);
+  ok(t.audio.paused === false, 'play on an already-playing page keeps playing');
+  const last = t.reports[t.reports.length - 1];
+  ok(last && last.playing === true, 'native service still sees playing=true');
+}
+
 async function scenarioVisibleUserPause() {
   console.log('\n7) User pauses from the page while the app is open');
   const t = boot();
@@ -393,7 +415,7 @@ async function scenarioVisibleUserPause() {
 }
 
 async function scenarioTransport() {
-  console.log('\n8) Next / previous from the notification');
+  console.log('\n9) Next / previous from the notification');
   const t = boot();
   await sleep(50);
   t.site.loadTrack(0, true);
@@ -412,7 +434,7 @@ async function scenarioTransport() {
 }
 
 async function scenarioTrackMetadata() {
-  console.log('\n9) Track metadata reaches the notification');
+  console.log('\n10) Track metadata reaches the notification');
   const t = boot();
   await sleep(50);
   t.site.loadTrack(1, true);
@@ -432,6 +454,7 @@ async function scenarioTrackMetadata() {
   await scenarioPauseKeepsSiteStateInSync();
   await scenarioBackground();
   await scenarioVisibleUserPause();
+  await scenarioIdempotentCommands();
   await scenarioTransport();
   await scenarioTrackMetadata();
 

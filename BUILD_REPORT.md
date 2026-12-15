@@ -91,7 +91,7 @@ Note: an earlier run failed at the test step with no retrievable logs (GitHub lo
      paused instead of playing.
   3. Notification Play now works on a page where no track has been loaded yet
      (falls back to the page's real Play control instead of a no-op `play()`).
-  4. Verification added: `tools/bridge-harness/run.js` (27 checks, run in CI, fails
+  4. Verification added: `tools/bridge-harness/run.js` (31 checks, run in CI, fails
      on the pre-fix bridge), rewritten `PlaybackStateTrackerTest`, and
      `PlaybackRegressionGuardTest` pinning both root causes.
   - Status of this fix: **automated checks only** - audible playback, screen-off
