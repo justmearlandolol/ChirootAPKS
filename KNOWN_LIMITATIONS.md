@@ -36,12 +36,20 @@ Honest list of what this personal build does **not** do or has **not** proven.
 6. **Third-party cookies are enabled.** Required for the Supabase auth
    iframe/callback flow; broader than a strict first-party-only configuration.
 
-7. **No audio ducking.** Transient focus loss (calls, other apps) pauses
-   playback and resumes automatically after focus gain instead of lowering
-   volume.
+7. **Audio focus belongs to the WebView, not to the app.** The page's audio is
+   rendered by Chromium, which owns system audio focus for it and implements
+   pause-on-call, ducking and post-call resume itself. The app deliberately does
+   **not** request focus (doing so stole it from Chromium, which paused the page
+   - see `PLAYBACK_FIX.md`). Do not reintroduce a focus request in
+   `PlaybackService`; `PlaybackRegressionGuardTest` fails if one appears.
 
 8. **No download manager.** The site has no observed download flows; file
    uploads (chooser) are supported, downloads are not.
+
+8a. **Playback automation covers the bridge, not a device.** `tools/bridge-harness/run.js`
+   runs the real `mediabridge.js` against a model of the site player and is run in
+   CI, but audible output, screen-off playback and lock-screen buttons are still
+   only verifiable on a phone. See `PLAYBACK_FIX.md` section 6.
 
 9. **Notification title freshness.** Track titles update when the page reports
    state (play/pause/track events, app resume). Aggressive background timer

@@ -77,6 +77,26 @@ Note: an earlier run failed at the test step with no retrievable logs (GitHub lo
 
 ## Changelog
 
+- **v3 — "playback won't start" fix (field report: pressing Play does nothing,
+  background playback dead):**
+  1. `PlaybackService` no longer requests/abandons Android audio focus. The page's
+     audio is rendered by Chromium in the WebView, which owns focus; the service's
+     own `AUDIOFOCUS_GAIN` request revoked focus from Chromium, which pauses page
+     media on focus loss - so every Play press paused itself a fraction of a
+     second later (`PLAYBACK_FIX.md`).
+  2. `mediabridge.js` now drives the site's own player API
+     (`window.__chirootPlayerNav`) instead of pausing the `<audio>` element behind
+     the page's back. A raw element pause left the page's `isPlaying` flag stale,
+     and `#btn-play` toggles on that flag - so the next Play tap on the page
+     paused instead of playing.
+  3. Notification Play now works on a page where no track has been loaded yet
+     (falls back to the page's real Play control instead of a no-op `play()`).
+  4. Verification added: `tools/bridge-harness/run.js` (27 checks, run in CI, fails
+     on the pre-fix bridge), rewritten `PlaybackStateTrackerTest`, and
+     `PlaybackRegressionGuardTest` pinning both root causes.
+  - Status of this fix: **automated checks only** - audible playback, screen-off
+    playback and lock-screen controls still need a device run.
+
 - **v2 — background playback hardening (after field report: “audio stops when
   the screen is off, cannot resume while off”):**
   1. `mediabridge.js` no longer treats a low `readyState` (buffer underrun

@@ -10,8 +10,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
-import android.media.AudioAttributes;
-import android.media.AudioFocusRequest;
 import android.media.AudioManager;
 import android.media.MediaMetadata;
 import android.media.session.MediaSession;
@@ -39,10 +37,21 @@ import android.util.Log;
  * state pushed from the page via MainActivity's JS bridge.
  *
  * <p>A partial wake lock and high-perf WiFi lock are held ONLY while media is
- * actively playing and are released on pause/stop. Audio focus is requested on
- * play and preserved across transient focus losses (calls/short interruptions)
- * so playback auto-resumes on {@code AUDIOFOCUS_GAIN}. Headphones/Bluetooth
+ * actively playing and are released on pause/stop. Headphones/Bluetooth
  * disconnect ({@code ACTION_AUDIO_BECOMING_NOISY}) pauses cleanly.
+ *
+ * <p><b>This service must never request Android audio focus.</b> The sound is
+ * produced by Chromium's media pipeline inside the WebView, which already owns
+ * system audio focus for the page's {@code <audio>} element
+ * ({@code org.chromium.content.browser.AudioFocusDelegate}). Audio focus is
+ * device-wide and "last request wins", so a second request from this service
+ * revokes focus from the WebView; Chromium answers a focus loss by pausing the
+ * page media. The app would then report "paused", release the locks, abandon
+ * focus, the WebView would regain focus and the page would stay paused - i.e.
+ * every Play press paused itself a fraction of a second later. Pause-on-call,
+ * ducking and post-call resume are Chromium's job for page media, so this
+ * service only mirrors state, keeps the process alive, and forwards transport
+ * commands the page cannot handle by itself.
  */
 public class PlaybackService extends Service {
 
@@ -82,19 +91,14 @@ public class PlaybackService extends Service {
     private final PlaybackStateTracker stateTracker = new PlaybackStateTracker();
 
     private NotificationManager notificationManager;
-    private AudioManager audioManager;
     private PowerManager.WakeLock wakeLock;
     private android.net.wifi.WifiManager.WifiLock wifiLock;
     private MediaSession mediaSession;
-    private AudioFocusRequest focusRequest;
 
     private CommandHandler commandHandler;
     private boolean foregroundStarted;
     private boolean noisyReceiverRegistered;
     private Runnable pendingStop;
-
-    private final AudioManager.OnAudioFocusChangeListener focusListener =
-            this::onAudioFocusChange;
 
     private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
         @Override
@@ -126,7 +130,6 @@ public class PlaybackService extends Service {
     public void onCreate() {
         super.onCreate();
         notificationManager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        audioManager = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
 
         NotificationChannel channel = new NotificationChannel(
                 CHANNEL_ID,
@@ -164,6 +167,9 @@ public class PlaybackService extends Service {
                 dispatch("prev");
             }
         });
+        // Volume keys raised/lowered by the media session target the music
+        // stream (no focus involvement: the stream is simply played to).
+        mediaSession.setPlaybackToLocal(AudioManager.STREAM_MUSIC);
         mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED));
 
         wakeLock = powerManager().newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Chiroot:playback");
@@ -186,16 +192,6 @@ public class PlaybackService extends Service {
         } catch (RuntimeException e) {
             Log.w(TAG, "WifiLock unavailable: " + e.getClass().getSimpleName());
         }
-
-        AudioAttributes attrs = new AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build();
-        focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setWillPauseWhenDucked(true)
-                .setOnAudioFocusChangeListener(focusListener)
-                .build();
     }
 
     private PowerManager powerManager() {
@@ -269,9 +265,6 @@ public class PlaybackService extends Service {
         }
 
         if (result.nowPlaying) {
-            if (result.requestFocus) {
-                requestAudioFocus();
-            }
             if (result.acquireLocks) {
                 acquireLocks();
                 registerNoisyReceiver();
@@ -286,9 +279,6 @@ public class PlaybackService extends Service {
             mediaSession.setActive(true);
             ensureForeground(false);
         } else {
-            if (result.abandonFocus) {
-                abandonAudioFocus();
-            }
             if (result.releaseLocks) {
                 releaseLocks();
                 unregisterNoisyReceiver();
@@ -374,15 +364,10 @@ public class PlaybackService extends Service {
     // --------------------------------------------------------------- commands
 
     private void handleUserPlay() {
-        stateTracker.onExplicitPlay();
         dispatch("play");
     }
 
     private void handleUserPause() {
-        boolean abandon = stateTracker.onExplicitPauseOrStop();
-        if (abandon) {
-            abandonAudioFocus();
-        }
         dispatch("pause");
     }
 
@@ -395,9 +380,14 @@ public class PlaybackService extends Service {
 
     private void dispatch(String command) {
         CommandHandler h = commandHandler;
-        if (h != null) {
-            h.onMediaCommand(command);
+        if (h == null) {
+            // Activity gone: nothing can render audio, so there is nobody to
+            // send the transport command to.
+            Log.w(TAG, "command '" + command + "' dropped: no activity bound");
+            return;
         }
+        Log.d(TAG, "command -> page: " + command);
+        h.onMediaCommand(command);
     }
 
     @Override
@@ -444,40 +434,6 @@ public class PlaybackService extends Service {
         // which Android 12+ forbids for FGS). The activity rebinds and re-pushes
         // state whenever it is alive.
         return START_NOT_STICKY;
-    }
-
-    // ------------------------------------------------------------ audio focus
-
-    private void requestAudioFocus() {
-        if (audioManager == null || focusRequest == null) {
-            return;
-        }
-        int res = audioManager.requestAudioFocus(focusRequest);
-        boolean granted = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
-        stateTracker.onFocusRequestResult(granted);
-        if (!granted) {
-            Log.w(TAG, "requestAudioFocus returned " + res);
-        }
-    }
-
-    private void abandonAudioFocus() {
-        if (audioManager == null || focusRequest == null) {
-            return;
-        }
-        audioManager.abandonAudioFocusRequest(focusRequest);
-        stateTracker.onFocusAbandoned();
-    }
-
-    private void onAudioFocusChange(int focusChange) {
-        PlaybackStateTracker.FocusResult res = stateTracker.onAudioFocusChange(focusChange);
-        if (res.abandonFocus) {
-            abandonAudioFocus();
-        }
-        if (res.command == PlaybackStateTracker.Command.PAUSE) {
-            dispatch("pause");
-        } else if (res.command == PlaybackStateTracker.Command.PLAY) {
-            dispatch("play");
-        }
     }
 
     // ----------------------------------------------------------- notification
@@ -537,7 +493,6 @@ public class PlaybackService extends Service {
         cancelPendingStop();
         unregisterNoisyReceiver();
         releaseLocks();
-        abandonAudioFocus();
         if (mediaSession != null) {
             mediaSession.setActive(false);
             mediaSession.release();

@@ -3,29 +3,23 @@ package com.chiroot.personal;
 /**
  * Pure-Java state machine for {@link PlaybackService}.
  *
- * <p>Tracks playback state, deduplicates repeated reports (while still retrying
- * a failed foreground-service promotion), and coordinates audio-focus handling
- * so transient focus loss (phone call, brief interruption) pauses without
- * abandoning audio focus and resumes automatically on focus gain.
+ * <p>Tracks playback state reported by the WebView media bridge and decides what
+ * the service must do: keep/drop the wake locks, promote the foreground service,
+ * and refresh the media notification. Duplicate reports are deduplicated, except
+ * while playback is active and the foreground promotion has not succeeded yet -
+ * that promotion is retried on every report until it works.
+ *
+ * <p><b>No audio-focus state lives here (on purpose).</b> The page's media is
+ * rendered by Chromium inside the WebView, which owns system audio focus for it,
+ * so this app must never request focus itself: two focus clients in one app
+ * steal from each other and Chromium pauses the page on the resulting focus
+ * loss (see {@link PlaybackService}). Pause-on-call, ducking and post-call
+ * resume therefore stay with Chromium; this class only mirrors state.
  */
 final class PlaybackStateTracker {
 
-    /** AudioFocus constants mirrored so unit tests run without Android stubs. */
-    static final int FOCUS_GAIN = 1;
-    static final int FOCUS_LOSS = -1;
-    static final int FOCUS_LOSS_TRANSIENT = -2;
-    static final int FOCUS_LOSS_TRANSIENT_CAN_DUCK = -3;
-
-    enum Command {
-        NONE,
-        PLAY,
-        PAUSE
-    }
-
     static final class MediaStateResult {
         final boolean applied;
-        final boolean requestFocus;
-        final boolean abandonFocus;
         final boolean acquireLocks;
         final boolean releaseLocks;
         final boolean ensureForeground;
@@ -35,8 +29,6 @@ final class PlaybackStateTracker {
         final String artist;
 
         MediaStateResult(boolean applied,
-                         boolean requestFocus,
-                         boolean abandonFocus,
                          boolean acquireLocks,
                          boolean releaseLocks,
                          boolean ensureForeground,
@@ -45,8 +37,6 @@ final class PlaybackStateTracker {
                          String title,
                          String artist) {
             this.applied = applied;
-            this.requestFocus = requestFocus;
-            this.abandonFocus = abandonFocus;
             this.acquireLocks = acquireLocks;
             this.releaseLocks = releaseLocks;
             this.ensureForeground = ensureForeground;
@@ -57,24 +47,12 @@ final class PlaybackStateTracker {
         }
     }
 
-    static final class FocusResult {
-        final Command command;
-        final boolean abandonFocus;
-
-        FocusResult(Command command, boolean abandonFocus) {
-            this.command = command;
-            this.abandonFocus = abandonFocus;
-        }
-    }
-
     private boolean playing;
     private boolean pushedPlaying;
     private String title = "";
     private String artist = "";
     private String pushedTitle = "";
     private String pushedArtist = "";
-    private boolean resumeOnFocusGain;
-    private boolean hasAudioFocus;
 
     /**
      * Handles a media-state report from the WebView bridge.
@@ -97,8 +75,8 @@ final class PlaybackStateTracker {
                 && title.equals(pushedTitle)
                 && artist.equals(pushedArtist);
         if (unchanged && (!nowPlaying || foregroundStarted)) {
-            return new MediaStateResult(false, false, false, false, false,
-                    false, false, playing, title, artist);
+            return new MediaStateResult(false, false, false, false,
+                    false, playing, title, artist);
         }
 
         pushedPlaying = nowPlaying;
@@ -109,16 +87,9 @@ final class PlaybackStateTracker {
         playing = nowPlaying;
 
         if (nowPlaying) {
-            boolean transitionToPlaying = !wasPlaying;
-            if (transitionToPlaying) {
-                resumeOnFocusGain = false;
-            }
-            boolean needFocus = transitionToPlaying || !hasAudioFocus;
             return new MediaStateResult(
                     true,
-                    needFocus,
-                    false,
-                    transitionToPlaying,
+                    !wasPlaying,   // acquire the wake/wifi locks on the transition
                     false,
                     true,
                     true,
@@ -127,18 +98,10 @@ final class PlaybackStateTracker {
                     artist);
         }
 
-        // Only abandon audio focus when NOT paused for a transient focus loss;
-        // abandoning it would prevent Android from delivering AUDIOFOCUS_GAIN.
-        boolean abandon = wasPlaying && !resumeOnFocusGain && hasAudioFocus;
-        if (wasPlaying && !resumeOnFocusGain) {
-            resumeOnFocusGain = false;
-        }
         return new MediaStateResult(
                 true,
                 false,
-                abandon,
-                false,
-                wasPlaying,
+                wasPlaying,        // release locks only if we were actually playing
                 false,
                 foregroundStarted,
                 false,
@@ -146,70 +109,8 @@ final class PlaybackStateTracker {
                 artist);
     }
 
-    /** Records the outcome of {@code AudioManager.requestAudioFocus}. */
-    void onFocusRequestResult(boolean granted) {
-        hasAudioFocus = granted;
-    }
-
-    /** Records that audio focus was abandoned explicitly. */
-    void onFocusAbandoned() {
-        hasAudioFocus = false;
-    }
-
-    /**
-     * Explicit user-initiated pause/stop (notification, headset, becoming noisy).
-     * Clears any pending transient-focus auto-resume so playback will not restart
-     * unexpectedly later.
-     */
-    boolean onExplicitPauseOrStop() {
-        resumeOnFocusGain = false;
-        boolean abandon = hasAudioFocus;
-        hasAudioFocus = false;
-        return abandon;
-    }
-
-    /** Explicit user-initiated play command. */
-    void onExplicitPlay() {
-        resumeOnFocusGain = false;
-    }
-
-    /** Handles an {@code AudioManager.OnAudioFocusChangeListener} callback. */
-    FocusResult onAudioFocusChange(int focusChange) {
-        switch (focusChange) {
-            case FOCUS_LOSS:
-                resumeOnFocusGain = false;
-                boolean abandon = hasAudioFocus;
-                hasAudioFocus = false;
-                return new FocusResult(playing ? Command.PAUSE : Command.NONE, abandon);
-            case FOCUS_LOSS_TRANSIENT:
-            case FOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                if (playing) {
-                    resumeOnFocusGain = true;
-                    return new FocusResult(Command.PAUSE, false);
-                }
-                return new FocusResult(Command.NONE, false);
-            case FOCUS_GAIN:
-                hasAudioFocus = true;
-                if (resumeOnFocusGain) {
-                    resumeOnFocusGain = false;
-                    return new FocusResult(Command.PLAY, false);
-                }
-                return new FocusResult(Command.NONE, false);
-            default:
-                return new FocusResult(Command.NONE, false);
-        }
-    }
-
     boolean isPlaying() {
         return playing;
-    }
-
-    boolean isResumeOnFocusGain() {
-        return resumeOnFocusGain;
-    }
-
-    boolean hasAudioFocus() {
-        return hasAudioFocus;
     }
 
     String getTitle() {

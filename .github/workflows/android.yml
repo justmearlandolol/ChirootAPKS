@@ -81,6 +81,9 @@ jobs:
               echo '```'
             } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
 
+      - name: Playback bridge harness (real mediabridge.js vs site-player model)
+        run: node tools/bridge-harness/run.js
+
       - name: Build debug APK
         run: |
           set -o pipefail

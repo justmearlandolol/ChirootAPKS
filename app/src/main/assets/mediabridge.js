@@ -19,6 +19,11 @@
  *    window.__chirootSetBackground(boolean), because BackgroundAudioWebView
  *    keeps Chromium's window visibility at VISIBLE during active playback.
  *  - Resumes window.__ChirootAudioContext if Web Audio (reverb) gets suspended.
+ *  - Drives Chiroot's own player API (window.__chirootPlayerNav) instead of
+ *    poking the <audio> element behind the page's back: the site keeps its own
+ *    isPlaying flag and its Play button is a toggle (isPlaying ? pause() : play()),
+ *    so a raw element pause left that flag stale and the next Play tap on the
+ *    page paused instead of played - i.e. "pressing Play does nothing".
  *  - Targets Chiroot's actual next/previous controls with media-key and label
  *    fallbacks.
  *  - Same-origin iframes are scanned too, in case the player is embedded.
@@ -225,30 +230,6 @@
     }
   }
 
-  function clickByIds(ids) {
-    try {
-      var fallback = null;
-      for (var i = 0; i < ids.length; i++) {
-        var n = document.getElementById(ids[i]);
-        if (!n) {
-          continue;
-        }
-        if (isVisibleNode(n)) {
-          n.click();
-          return true;
-        }
-        if (!fallback) {
-          fallback = n;
-        }
-      }
-      if (fallback) {
-        fallback.click();
-        return true;
-      }
-    } catch (e) { /* ignore */ }
-    return false;
-  }
-
   function clickByLabel(pattern) {
     try {
       var nodes = document.querySelectorAll('button, [role="button"], a');
@@ -285,27 +266,93 @@
     } catch (e2) { /* ignore */ }
   }
 
+  /* Chiroot's own player API (Main.html: window.__chirootPlayerNav = {next, prev,
+   * togglePlay, unlock}). Using it keeps the page's isPlaying flag, the
+   * play/pause icon, mediaSession metadata and the RPC presence in sync. */
+  function sitePlayerNav() {
+    try {
+      var nav = window.__chirootPlayerNav;
+      if (nav && typeof nav.togglePlay === 'function') {
+        return nav;
+      }
+    } catch (e) { /* ignore */ }
+    return null;
+  }
+
+  function hasSource(el) {
+    try {
+      return !!(el && (el.currentSrc || el.getAttribute('src')));
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clickElementById(id) {
+    try {
+      var node = document.getElementById(id);
+      if (!node) {
+        return false;
+      }
+      node.click();
+      return true;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  /* Starts playback through the page's player so both stay in sync. */
+  function requestSitePlay(el) {
+    var nav = sitePlayerNav();
+    if (nav) {
+      try {
+        nav.togglePlay();   // element is paused here, so this plays
+        return true;
+      } catch (e) { /* fall through */ }
+    }
+    if (hasSource(el)) {
+      try {
+        var p = el.play();
+        if (p && p.catch) {
+          p.catch(function () {});
+        }
+        return true;
+      } catch (e2) { /* fall through */ }
+    }
+    // Nothing loaded yet (or no element): use the page's real Play control.
+    if (clickElementById('btn-play') || clickElementById('persistent-play')) {
+      return true;
+    }
+    return clickByLabel(/(play|putar|mainkan|\u25b6)/i);
+  }
+
+  /* Pauses through the page's player so its isPlaying flag flips too. */
+  function requestSitePause(el) {
+    var nav = sitePlayerNav();
+    if (nav) {
+      try {
+        nav.togglePlay();   // element is playing here, so this pauses
+        return true;
+      } catch (e) { /* fall through */ }
+    }
+    if (el && !el.paused) {
+      try {
+        el.pause();
+        return true;
+      } catch (e2) { /* fall through */ }
+    }
+    return false;
+  }
+
   function tryPlay() {
     resumeAudioContext();
     var el = findMedia();
     if (el && el._switchingSource) {
       return true;
     }
-    if (el && el.paused) {
-      try {
-        var p = el.play();
-        if (p && p.catch) {
-          p.catch(function () {});
-        }
-      } catch (e) { /* ignore */ }
-      return true;
+    if (el && !el.paused && !el.ended) {
+      return false;   // already playing
     }
-    if (!el) {
-      clickByIds(['persistent-play', 'btn-play']);
-      clickByLabel(/(play|putar|mainkan|\u25b6)/i);
-      return true;
-    }
-    return false;
+    return requestSitePlay(el);
   }
 
   function clearResumeTimer() {
@@ -460,6 +507,9 @@
       resumeAttempts = 0;
       var el = findMedia();
       if (shouldAutoResume() && el && el.paused && !el._switchingSource) {
+        // Screen off / app in background: the site (or the system) paused
+        // without us asking. Resume through the page's player so its isPlaying
+        // flag and UI stay correct, then report the outcome.
         scheduleResume();
       } else {
         report();
@@ -502,11 +552,7 @@
         clearResumeTimer();
         clearEndedGraceTimer();
         el = findMedia();
-        if (el) {
-          if (!el.paused) {
-            el.pause();
-          }
-        } else {
+        if (!requestSitePause(el)) {
           clickByLabel(/(pause|jeda|berhenti|\u23f8)/i);
         }
       } else if (cmd === 'toggle') {
@@ -517,7 +563,7 @@
           resumeAttempts = 0;
           clearResumeTimer();
           clearEndedGraceTimer();
-          el.pause();
+          requestSitePause(el);
         } else {
           nativePauseActive = false;
           intendedPlaying = true;
@@ -533,7 +579,12 @@
         clearResumeTimer();
         clearEndedGraceTimer();
         resumeAudioContext();
-        if (!clickByIds(['persistent-next', 'cmp-btn-next', 'btn-next'])) {
+        var navNext = sitePlayerNav();
+        if (navNext && typeof navNext.next === 'function') {
+          navNext.next();
+        } else if (!clickElementById('btn-next')
+            && !clickElementById('persistent-next')
+            && !clickElementById('cmp-btn-next')) {
           simulateMediaKey(176, 'MediaTrackNext');
           clickByLabel(/(next|berikut|selanjut|lanjut|forward)/i);
         }
@@ -544,7 +595,12 @@
         clearResumeTimer();
         clearEndedGraceTimer();
         resumeAudioContext();
-        if (!clickByIds(['persistent-prev', 'cmp-btn-prev', 'btn-prev'])) {
+        var navPrev = sitePlayerNav();
+        if (navPrev && typeof navPrev.prev === 'function') {
+          navPrev.prev();
+        } else if (!clickElementById('btn-prev')
+            && !clickElementById('persistent-prev')
+            && !clickElementById('cmp-btn-prev')) {
           simulateMediaKey(177, 'MediaTrackPrevious');
           clickByLabel(/(prev|previous|sebelum|kembali|back)/i);
         }

@@ -446,10 +446,15 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
         if (mediaBridgeScript == null) {
             mediaBridgeScript = loadAsset("mediabridge.js");
         }
-        if (!mediaBridgeScript.isEmpty()) {
-            mediaBridgeInjected = true;
-            webView.evaluateJavascript(mediaBridgeScript, null);
+        if (mediaBridgeScript.isEmpty()) {
+            // Without this script the app never learns that audio is playing, so
+            // no foreground service, wake lock or notification appears.
+            android.util.Log.e("Chiroot", "mediabridge.js missing from assets; "
+                    + "background playback and media controls are unavailable");
+            return;
         }
+        mediaBridgeInjected = true;
+        webView.evaluateJavascript(mediaBridgeScript, null);
     }
 
     private void queryMediaState() {
@@ -474,6 +479,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
             if (safe.isEmpty()) {
                 return;
             }
+            android.util.Log.d("Chiroot", "media command from service: " + safe);
             if ("play".equals(safe) || "next".equals(safe) || "prev".equals(safe)) {
                 webView.setKeepAwakeForAudio(!isFinishing());
                 webView.setRendererPriorityPolicy(
