@@ -283,8 +283,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
             boolean connectivity = code == WebViewClient.ERROR_HOST_LOOKUP
                     || code == WebViewClient.ERROR_CONNECT
                     || code == WebViewClient.ERROR_TIMEOUT
-                    || code == WebViewClient.ERROR_IO
-                    || code == WebViewClient.ERROR_PROXY;
+                    || code == WebViewClient.ERROR_IO;
             showError(connectivity
                     ? getString(R.string.error_offline)
                     : getString(R.string.error_generic));

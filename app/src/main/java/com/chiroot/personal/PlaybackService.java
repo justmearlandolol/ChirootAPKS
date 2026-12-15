@@ -389,13 +389,16 @@ public class PlaybackService extends Service {
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setShowWhen(false)
                 .addAction(new Notification.Action.Builder(
+                        showPause ? R.drawable.ic_pause : R.drawable.ic_play,
                         getString(showPause ? R.string.action_pause : R.string.action_play),
                         actionIntent(showPause ? ACTION_PAUSE : ACTION_PLAY, 10))
                         .build())
                 .addAction(new Notification.Action.Builder(
+                        R.drawable.ic_prev,
                         getString(R.string.action_previous),
                         actionIntent(ACTION_PREV, 11)).build())
                 .addAction(new Notification.Action.Builder(
+                        R.drawable.ic_next,
                         getString(R.string.action_next),
                         actionIntent(ACTION_NEXT, 12)).build());
 
