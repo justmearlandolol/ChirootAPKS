@@ -2,17 +2,25 @@
  * Chiroot media bridge — injected into trusted pages only.
  *
  * Reports <audio>/<video> playback state to the native app so it can drive the
- * foreground-service media notification, and exposes a tiny control function the
- * native side calls for notification / headset buttons.
+ * foreground-service media notification, and exposes tiny control hooks the
+ * native side calls for notification / headset buttons and real lifecycle state.
  *
  * Background-playback hardening:
  *  - "playing" is derived only from the element's paused/ended flags (never
  *    readyState), so a momentary buffer underrun while the screen is off can
  *    not be misreported as paused (which would release the wake lock).
- *  - If the page (or anything else) pauses media while the document is hidden
- *    and the user was listening, playback is resumed automatically. A pause
- *    requested from the app's own notification/lock-screen controls sets a
- *    suppression flag first and is always respected.
+ *  - Prefers <audio> elements over <video> and ignores muted camera streams
+ *    (e.g. #qr-video), so the QR scanner cannot hijack media state.
+ *  - Ignores transient pauses caused by track source switching
+ *    (el._switchingSource) and keeps a brief grace period after "ended" (and
+ *    during the subsequent "loadstart") so auto-advance between tracks does not
+ *    drop WakeLock/WifiLock/AudioFocus while the screen is off.
+ *  - Tracks the real Activity background state passed via
+ *    window.__chirootSetBackground(boolean), because BackgroundAudioWebView
+ *    keeps Chromium's window visibility at VISIBLE during active playback.
+ *  - Resumes window.__ChirootAudioContext if Web Audio (reverb) gets suspended.
+ *  - Targets Chiroot's actual next/previous controls with media-key and label
+ *    fallbacks.
  *  - Same-origin iframes are scanned too, in case the player is embedded.
  *
  * Security: this script never reads or transmits cookies, tokens, passwords or
@@ -26,18 +34,31 @@
   }
   window.__chirootBridgeInstalled = true;
 
+  var ENDED_GRACE_MS = 2000;
+  var SWITCH_GRACE_MS = 8000;
+
   var intendedPlaying = false;    // the user wants music to be playing
   var nativePauseActive = false;  // pause issued from the app's own controls
+  var appInBackground = false;    // real Android Activity background state
   var resumeAttempts = 0;
   var resumeTimer = null;
+  var endedGraceTimer = null;
   var attachedDocs = [];
 
   function getNative() {
     return window.ChirootNative;
   }
 
+  function isHidden() {
+    return appInBackground || document.visibilityState !== 'visible';
+  }
+
   function isMedia(node) {
     return !!node && (node.tagName === 'AUDIO' || node.tagName === 'VIDEO');
+  }
+
+  function isIgnoredVideo(el) {
+    return !!el && el.tagName === 'VIDEO' && !!el.muted && !!el.srcObject;
   }
 
   function mediaDocs() {
@@ -56,29 +77,108 @@
     return docs;
   }
 
-  function findMedia() {
-    var docs = mediaDocs();
+  function findFirstByTag(docs, tag, skipIgnoredVideo) {
     var di, i, el, els;
+    var switching = null;
     var pausedFallback = null;
+    var first = null;
     for (di = 0; di < docs.length; di++) {
-      els = docs[di].querySelectorAll('audio, video');
+      els = docs[di].querySelectorAll(tag);
       for (i = 0; i < els.length; i++) {
         el = els[i];
+        if (skipIgnoredVideo && isIgnoredVideo(el)) {
+          continue;
+        }
+        if (!first) {
+          first = el;
+        }
         if (!el.paused && !el.ended) {
           return el;
+        }
+        if (!switching && el._switchingSource) {
+          switching = el;
         }
         if (!pausedFallback && el.currentTime > 0) {
           pausedFallback = el;
         }
       }
     }
-    for (di = 0; di < docs.length; di++) {
-      el = docs[di].querySelector('audio, video');
-      if (el) {
-        return el;
+    return switching || pausedFallback || first;
+  }
+
+  function findMedia() {
+    var docs = mediaDocs();
+    var audio = findFirstByTag(docs, 'audio', false);
+    if (audio) {
+      return audio;
+    }
+    return findFirstByTag(docs, 'video', true);
+  }
+
+  function isTrackedMedia(target) {
+    if (!isMedia(target)) {
+      return false;
+    }
+    if (target.tagName === 'VIDEO') {
+      if (isIgnoredVideo(target)) {
+        return false;
+      }
+      if (findFirstByTag(mediaDocs(), 'audio', false)) {
+        return false;
       }
     }
-    return pausedFallback;
+    return true;
+  }
+
+  function observeAudioContext() {
+    try {
+      var ctx = window.__ChirootAudioContext;
+      if (!ctx || ctx.__chirootObserved || typeof ctx.addEventListener !== 'function') {
+        return;
+      }
+      ctx.__chirootObserved = true;
+      ctx.addEventListener('statechange', function () {
+        if (ctx.state === 'suspended' && intendedPlaying && !nativePauseActive) {
+          resumeAudioContext();
+        }
+      });
+    } catch (e) { /* ignore */ }
+  }
+
+  function resumeAudioContext() {
+    try {
+      var ctx = window.__ChirootAudioContext;
+      if (ctx) {
+        observeAudioContext();
+        if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+          var p = ctx.resume();
+          if (p && p.catch) {
+            p.catch(function () {});
+          }
+        }
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  function clearEndedGraceTimer() {
+    if (endedGraceTimer) {
+      clearTimeout(endedGraceTimer);
+      endedGraceTimer = null;
+    }
+  }
+
+  function startEndedGraceTimer(delayMs) {
+    clearEndedGraceTimer();
+    endedGraceTimer = setTimeout(function () {
+      endedGraceTimer = null;
+      var el = findMedia();
+      if (!el || el.paused || el.ended) {
+        if (!el || !el._switchingSource) {
+          intendedPlaying = false;
+        }
+      }
+      report();
+    }, delayMs);
   }
 
   function report() {
@@ -90,7 +190,10 @@
       var el = findMedia();
       // NOTE: deliberately NOT checking readyState here — a stalled buffer
       // while the screen is off must never look like "paused" to the app.
-      var playing = !!el && !el.paused && !el.ended;
+      var activelyPlaying = !!el && !el.paused && !el.ended;
+      var transitioning = !!el && !!el._switchingSource && intendedPlaying && !nativePauseActive;
+      var awaitingAutoAdvance = !!endedGraceTimer && intendedPlaying && !nativePauseActive;
+      var playing = activelyPlaying || transitioning || awaitingAutoAdvance;
       var title = document.title || '';
       var artist = '';
       try {
@@ -114,12 +217,44 @@
     } catch (e2) { /* ignore */ }
   }
 
+  function isVisibleNode(n) {
+    try {
+      return n.offsetParent !== null || n.getClientRects().length > 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function clickByIds(ids) {
+    try {
+      var fallback = null;
+      for (var i = 0; i < ids.length; i++) {
+        var n = document.getElementById(ids[i]);
+        if (!n) {
+          continue;
+        }
+        if (isVisibleNode(n)) {
+          n.click();
+          return true;
+        }
+        if (!fallback) {
+          fallback = n;
+        }
+      }
+      if (fallback) {
+        fallback.click();
+        return true;
+      }
+    } catch (e) { /* ignore */ }
+    return false;
+  }
+
   function clickByLabel(pattern) {
     try {
       var nodes = document.querySelectorAll('button, [role="button"], a');
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
-        if (n.offsetParent === null && n.getClientRects().length === 0) {
+        if (!isVisibleNode(n)) {
           continue;
         }
         var label = n.getAttribute('aria-label') || n.getAttribute('title') || (n.textContent || '');
@@ -151,7 +286,11 @@
   }
 
   function tryPlay() {
+    resumeAudioContext();
     var el = findMedia();
+    if (el && el._switchingSource) {
+      return true;
+    }
     if (el && el.paused) {
       try {
         var p = el.play();
@@ -162,7 +301,8 @@
       return true;
     }
     if (!el) {
-      clickByLabel(/^(play|putar|mainkan|\u25b6)/i);
+      clickByIds(['persistent-play', 'btn-play']);
+      clickByLabel(/(play|putar|mainkan|\u25b6)/i);
       return true;
     }
     return false;
@@ -175,6 +315,10 @@
     }
   }
 
+  function shouldAutoResume() {
+    return intendedPlaying && !nativePauseActive && isHidden();
+  }
+
   function scheduleResume() {
     if (resumeTimer || resumeAttempts >= 8) {
       return;
@@ -183,36 +327,58 @@
     var delay = 250 * Math.min(resumeAttempts, 4); // 250/500/750/1000…
     resumeTimer = setTimeout(function () {
       resumeTimer = null;
-      if (intendedPlaying && !nativePauseActive) {
-        tryPlay();
+      var el = findMedia();
+      if (!intendedPlaying || nativePauseActive) {
+        return;
       }
+      if (el && !el.paused && !el.ended) {
+        resumeAttempts = 0;
+        resumeAudioContext();
+        report();
+        return;
+      }
+      tryPlay();
       setTimeout(report, 200);
       // Keep trying for a while if we are still hidden and still should play.
-      if (intendedPlaying && !nativePauseActive &&
-          document.visibilityState !== 'visible') {
+      if (shouldAutoResume()) {
         scheduleResume();
       }
     }, delay);
   }
 
-  function shouldAutoResume() {
-    return intendedPlaying && !nativePauseActive &&
-        document.visibilityState !== 'visible';
-  }
-
   function onPlayEvent(target) {
-    if (!isMedia(target)) {
+    if (!isTrackedMedia(target)) {
       return;
     }
     intendedPlaying = true;
     nativePauseActive = false;
     resumeAttempts = 0;
     clearResumeTimer();
+    clearEndedGraceTimer();
+    resumeAudioContext();
     report();
   }
 
+  function onLoadStartEvent(target) {
+    if (!isTrackedMedia(target)) {
+      return;
+    }
+    // Track switch or auto-advance started loading while we were holding grace:
+    // extend briefly so slow mobile networks keep WakeLock/WifiLock held.
+    if (endedGraceTimer && intendedPlaying && !nativePauseActive) {
+      startEndedGraceTimer(SWITCH_GRACE_MS);
+    }
+  }
+
   function onPauseEvent(target) {
-    if (!isMedia(target)) {
+    if (!isTrackedMedia(target)) {
+      return;
+    }
+    if (target._switchingSource) {
+      // Player paused internally while swapping track source; do not drop locks.
+      return;
+    }
+    if (endedGraceTimer && intendedPlaying && !nativePauseActive) {
       return;
     }
     if (shouldAutoResume()) {
@@ -225,23 +391,35 @@
     if (nativePauseActive) {
       intendedPlaying = false;
       clearResumeTimer();
-    } else if (document.visibilityState === 'visible') {
+      clearEndedGraceTimer();
+    } else if (!isHidden()) {
       // Pause the user can see: intentional.
       intendedPlaying = false;
       resumeAttempts = 0;
       clearResumeTimer();
+      clearEndedGraceTimer();
     }
     report();
   }
 
   function onEndedEvent(target) {
-    if (!isMedia(target)) {
+    if (!isTrackedMedia(target)) {
       return;
     }
-    // Natural end of track. If the site auto-advances it will fire "play".
-    intendedPlaying = false;
-    resumeAttempts = 0;
     clearResumeTimer();
+    resumeAttempts = 0;
+    if (nativePauseActive) {
+      intendedPlaying = false;
+      clearEndedGraceTimer();
+      report();
+      return;
+    }
+    // Hold playing state briefly so auto-advance / loop can load the next track
+    // without releasing WakeLock, WifiLock, or AudioFocus across the gap.
+    if (intendedPlaying) {
+      startEndedGraceTimer(ENDED_GRACE_MS);
+      return;
+    }
     report();
   }
 
@@ -251,6 +429,13 @@
     }
     attachedDocs.push(doc);
     doc.addEventListener('play', function (ev) { onPlayEvent(ev.target); }, true);
+    doc.addEventListener('playing', function (ev) { onPlayEvent(ev.target); }, true);
+    doc.addEventListener('loadedmetadata', function (ev) {
+      if (isTrackedMedia(ev.target)) {
+        report();
+      }
+    }, true);
+    doc.addEventListener('loadstart', function (ev) { onLoadStartEvent(ev.target); }, true);
     doc.addEventListener('pause', function (ev) { onPauseEvent(ev.target); }, true);
     doc.addEventListener('ended', function (ev) { onEndedEvent(ev.target); }, true);
   }
@@ -260,17 +445,12 @@
     for (var i = 0; i < docs.length; i++) {
       attachDoc(docs[i]);
     }
+    observeAudioContext();
   }
 
-  attachAllDocs();
-  // Late-loading same-origin iframes: retry a few times after injection.
-  [1000, 3000, 8000, 15000].forEach(function (t) {
-    setTimeout(attachAllDocs, t);
-  });
-
-  document.addEventListener('visibilitychange', function () {
+  function handleVisibilityChange() {
     attachAllDocs();
-    if (document.visibilityState === 'visible') {
+    if (!isHidden()) {
       resumeAttempts = 0;
       if (intendedPlaying && !nativePauseActive) {
         tryPlay();
@@ -279,13 +459,30 @@
     } else {
       resumeAttempts = 0;
       var el = findMedia();
-      if (shouldAutoResume() && el && el.paused) {
+      if (shouldAutoResume() && el && el.paused && !el._switchingSource) {
         scheduleResume();
       } else {
         report();
       }
     }
-  }, true);
+  }
+
+  attachAllDocs();
+  // Late-loading same-origin iframes or Web Audio contexts: retry briefly.
+  [1000, 3000, 8000, 15000].forEach(function (t) {
+    setTimeout(attachAllDocs, t);
+  });
+
+  document.addEventListener('visibilitychange', handleVisibilityChange, true);
+
+  window.__chirootSetBackground = function (inBackground) {
+    var next = !!inBackground;
+    if (next === appInBackground) {
+      return;
+    }
+    appInBackground = next;
+    handleVisibilityChange();
+  };
 
   window.__chirootControl = function (cmd) {
     try {
@@ -295,40 +492,66 @@
         intendedPlaying = true;
         resumeAttempts = 0;
         clearResumeTimer();
+        clearEndedGraceTimer();
         tryPlay();
       } else if (cmd === 'pause') {
         // Flag first so our own pause handler treats this as intentional.
         nativePauseActive = true;
         intendedPlaying = false;
+        resumeAttempts = 0;
         clearResumeTimer();
+        clearEndedGraceTimer();
         el = findMedia();
-        if (el && !el.paused) {
-          el.pause();
+        if (el) {
+          if (!el.paused) {
+            el.pause();
+          }
         } else {
-          clickByLabel(/^(pause|jeda|berhenti|\u23f8)/i);
+          clickByLabel(/(pause|jeda|berhenti|\u23f8)/i);
         }
       } else if (cmd === 'toggle') {
         el = findMedia();
         if (el && !el.paused && !el.ended) {
           nativePauseActive = true;
           intendedPlaying = false;
+          resumeAttempts = 0;
           clearResumeTimer();
+          clearEndedGraceTimer();
           el.pause();
         } else {
           nativePauseActive = false;
           intendedPlaying = true;
           resumeAttempts = 0;
           clearResumeTimer();
+          clearEndedGraceTimer();
           tryPlay();
         }
       } else if (cmd === 'next') {
-        simulateMediaKey(175, 'MediaNextTrack');
-        clickByLabel(/^(next|berikut|selanjut|lanjut|forward)/i);
+        nativePauseActive = false;
+        intendedPlaying = true;
+        resumeAttempts = 0;
+        clearResumeTimer();
+        clearEndedGraceTimer();
+        resumeAudioContext();
+        if (!clickByIds(['persistent-next', 'cmp-btn-next', 'btn-next'])) {
+          simulateMediaKey(176, 'MediaTrackNext');
+          clickByLabel(/(next|berikut|selanjut|lanjut|forward)/i);
+        }
       } else if (cmd === 'prev') {
-        simulateMediaKey(176, 'MediaPrevTrack');
-        clickByLabel(/^(prev|previous|sebelum|kembali|back)/i);
+        nativePauseActive = false;
+        intendedPlaying = true;
+        resumeAttempts = 0;
+        clearResumeTimer();
+        clearEndedGraceTimer();
+        resumeAudioContext();
+        if (!clickByIds(['persistent-prev', 'cmp-btn-prev', 'btn-prev'])) {
+          simulateMediaKey(177, 'MediaTrackPrevious');
+          clickByLabel(/(prev|previous|sebelum|kembali|back)/i);
+        }
       } else if (cmd === 'query') {
         attachAllDocs();
+        report();
+        return;
       }
       setTimeout(report, 150);
       setTimeout(report, 600);

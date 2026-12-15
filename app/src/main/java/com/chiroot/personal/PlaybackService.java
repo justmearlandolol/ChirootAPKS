@@ -5,8 +5,11 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.AudioFocusRequest;
 import android.media.AudioManager;
@@ -14,28 +17,32 @@ import android.media.MediaMetadata;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.os.Binder;
+import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.os.SystemClock;
 import android.util.Log;
 
 /**
  * Foreground playback service.
  *
  * <p>Keeps Chiroot audio alive while the app is backgrounded or the screen is
- * locked by (a) running as a mediaPlayback foreground service so the process
- * is not cached/frozen, and (b) exposing a {@link MediaSession} with a
- * MediaStyle notification (play/pause/next/prev + tap-to-open).
+ * locked by (a) running as a started {@code mediaPlayback} foreground service
+ * so the process is not cached/frozen, and (b) exposing a {@link MediaSession}
+ * with a MediaStyle notification (play/pause/next/prev + tap-to-open).
  *
  * <p>The audio itself is still rendered by the website inside the WebView —
  * this service never duplicates the audio engine. It forwards transport
  * commands to the page through {@link CommandHandler} and mirrors playback
  * state pushed from the page via MainActivity's JS bridge.
  *
- * <p>A partial wake lock is held ONLY while media is actively playing and is
- * released on pause/stop. Audio focus is requested on play, abandoned on
- * pause; a transient loss (call/other app) pauses and auto-resumes on gain.
+ * <p>A partial wake lock and high-perf WiFi lock are held ONLY while media is
+ * actively playing and are released on pause/stop. Audio focus is requested on
+ * play and preserved across transient focus losses (calls/short interruptions)
+ * so playback auto-resumes on {@code AUDIOFOCUS_GAIN}. Headphones/Bluetooth
+ * disconnect ({@code ACTION_AUDIO_BECOMING_NOISY}) pauses cleanly.
  */
 public class PlaybackService extends Service {
 
@@ -55,6 +62,7 @@ public class PlaybackService extends Service {
     private static final int NOTIFICATION_ID = 42;
     private static final long UNBIND_STOP_DELAY_MS = 3000L;
 
+    static final String ACTION_START = "com.chiroot.personal.action.START";
     private static final String ACTION_PLAY = "com.chiroot.personal.action.PLAY";
     private static final String ACTION_PAUSE = "com.chiroot.personal.action.PAUSE";
     private static final String ACTION_TOGGLE = "com.chiroot.personal.action.TOGGLE";
@@ -62,31 +70,57 @@ public class PlaybackService extends Service {
     private static final String ACTION_PREV = "com.chiroot.personal.action.PREV";
     private static final String ACTION_STOP = "com.chiroot.personal.action.STOP";
 
+    private static final long SUPPORTED_ACTIONS = PlaybackState.ACTION_PLAY
+            | PlaybackState.ACTION_PAUSE
+            | PlaybackState.ACTION_PLAY_PAUSE
+            | PlaybackState.ACTION_STOP
+            | PlaybackState.ACTION_SKIP_TO_NEXT
+            | PlaybackState.ACTION_SKIP_TO_PREVIOUS;
+
     private final IBinder binder = new LocalBinder();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final PlaybackStateTracker stateTracker = new PlaybackStateTracker();
 
     private NotificationManager notificationManager;
     private AudioManager audioManager;
     private PowerManager.WakeLock wakeLock;
+    private android.net.wifi.WifiManager.WifiLock wifiLock;
     private MediaSession mediaSession;
     private AudioFocusRequest focusRequest;
 
     private CommandHandler commandHandler;
     private boolean foregroundStarted;
-    private boolean playing;
-    private boolean resumeOnFocusGain;
-    private String title = "";
-    private String artist = "";
+    private boolean noisyReceiverRegistered;
     private Runnable pendingStop;
 
-    // Last state actually pushed to the notification/session (dedupe + retry).
-    private boolean pushedPlaying;
-    private String pushedTitle = "";
-    private String pushedArtist = "";
-
-    private android.net.wifi.WifiManager.WifiLock wifiLock;
     private final AudioManager.OnAudioFocusChangeListener focusListener =
             this::onAudioFocusChange;
+
+    private final BroadcastReceiver noisyReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (AudioManager.ACTION_AUDIO_BECOMING_NOISY.equals(intent.getAction())
+                    && stateTracker.isPlaying()) {
+                Log.i(TAG, "audio becoming noisy; pausing playback");
+                handleUserPause();
+            }
+        }
+    };
+
+    /**
+     * Promotes the service to a started foreground service when playback begins
+     * (pairing with {@code bindService} in {@link MainActivity}). Safe to call
+     * multiple times; catches background-start restrictions on Android 12+.
+     */
+    static void ensureStarted(Context context) {
+        Intent intent = new Intent(context, PlaybackService.class).setAction(ACTION_START);
+        try {
+            context.startForegroundService(intent);
+        } catch (RuntimeException e) {
+            Log.e(TAG, "startForegroundService failed: " + e.getClass().getSimpleName()
+                    + ": " + e.getMessage());
+        }
+    }
 
     @Override
     public void onCreate() {
@@ -103,23 +137,21 @@ public class PlaybackService extends Service {
         notificationManager.createNotificationChannel(channel);
 
         mediaSession = new MediaSession(this, "Chiroot");
-        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS
-                | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
         mediaSession.setSessionActivity(openAppIntent());
         mediaSession.setCallback(new MediaSession.Callback() {
             @Override
             public void onPlay() {
-                dispatch("play");
+                handleUserPlay();
             }
 
             @Override
             public void onPause() {
-                dispatch("pause");
+                handleUserPause();
             }
 
             @Override
             public void onStop() {
-                dispatch("pause");
+                handleUserStop();
             }
 
             @Override
@@ -132,16 +164,7 @@ public class PlaybackService extends Service {
                 dispatch("prev");
             }
         });
-        mediaSession.setPlaybackState(new PlaybackState.Builder()
-                .setActions(PlaybackState.ACTION_PLAY
-                        | PlaybackState.ACTION_PAUSE
-                        | PlaybackState.ACTION_PLAY_PAUSE
-                        | PlaybackState.ACTION_STOP
-                        | PlaybackState.ACTION_SKIP_TO_NEXT
-                        | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                .setState(PlaybackState.STATE_PAUSED,
-                        PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
-                .build());
+        mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED));
 
         wakeLock = powerManager().newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Chiroot:playback");
         wakeLock.setReferenceCounted(false);
@@ -177,6 +200,16 @@ public class PlaybackService extends Service {
 
     private PowerManager powerManager() {
         return (PowerManager) getSystemService(Context.POWER_SERVICE);
+    }
+
+    private PlaybackState buildPlaybackState(int state) {
+        return new PlaybackState.Builder()
+                .setActions(SUPPORTED_ACTIONS)
+                .setState(state,
+                        PlaybackState.PLAYBACK_POSITION_UNKNOWN,
+                        state == PlaybackState.STATE_PLAYING ? 1f : 0f,
+                        SystemClock.elapsedRealtime())
+                .build();
     }
 
     // ---------------------------------------------------------------- binding
@@ -221,109 +254,144 @@ public class PlaybackService extends Service {
         }
     }
 
+    public boolean isForegroundStarted() {
+        return foregroundStarted;
+    }
+
     // -------------------------------------------------------- state from page
 
     /** Called (on the main thread) whenever the page reports playback state. */
     public void updateState(boolean nowPlaying, String newTitle, String newArtist) {
-        title = newTitle == null ? "" : newTitle;
-        artist = newArtist == null ? "" : newArtist;
-
-        // Deduplicate identical reports, but never skip a retry of a failed
-        // foreground start while we believe audio is playing.
-        boolean unchanged = nowPlaying == pushedPlaying
-                && title.equals(pushedTitle) && artist.equals(pushedArtist);
-        if (unchanged && (!nowPlaying || foregroundStarted)) {
+        PlaybackStateTracker.MediaStateResult result =
+                stateTracker.onMediaState(nowPlaying, newTitle, newArtist, foregroundStarted);
+        if (!result.applied) {
             return;
         }
-        pushedPlaying = nowPlaying;
-        pushedTitle = title;
-        pushedArtist = artist;
 
-        boolean wasPlaying = playing;
-        playing = nowPlaying;
-
-        if (nowPlaying) {
-            if (!wasPlaying) {
+        if (result.nowPlaying) {
+            if (result.requestFocus) {
                 requestAudioFocus();
-                if (!wakeLock.isHeld()) {
-                    wakeLock.acquire();
-                }
-                if (wifiLock != null && !wifiLock.isHeld()) {
-                    wifiLock.acquire();
-                }
-                resumeOnFocusGain = false;
+            }
+            if (result.acquireLocks) {
+                acquireLocks();
+                registerNoisyReceiver();
             }
             mediaSession.setMetadata(new MediaMetadata.Builder()
                     .putString(MediaMetadata.METADATA_KEY_TITLE,
-                            title.isEmpty() ? getString(R.string.notification_title) : title)
+                            result.title.isEmpty() ? getString(R.string.notification_title) : result.title)
                     .putString(MediaMetadata.METADATA_KEY_ARTIST,
-                            artist.isEmpty() ? getString(R.string.notification_idle) : artist)
+                            result.artist.isEmpty() ? getString(R.string.notification_idle) : result.artist)
                     .build());
-            mediaSession.setPlaybackState(new PlaybackState.Builder()
-                    .setActions(PlaybackState.ACTION_PLAY
-                            | PlaybackState.ACTION_PAUSE
-                            | PlaybackState.ACTION_PLAY_PAUSE
-                            | PlaybackState.ACTION_STOP
-                            | PlaybackState.ACTION_SKIP_TO_NEXT
-                            | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                    .setState(PlaybackState.STATE_PLAYING,
-                            PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
-                    .build());
+            mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PLAYING));
             mediaSession.setActive(true);
-            ensureForeground();
+            ensureForeground(false);
         } else {
-            if (wasPlaying) {
-                resumeOnFocusGain = false;
+            if (result.abandonFocus) {
                 abandonAudioFocus();
             }
-            if (wakeLock.isHeld()) {
-                wakeLock.release();
-            }
-            if (wifiLock != null && wifiLock.isHeld()) {
-                wifiLock.release();
+            if (result.releaseLocks) {
+                releaseLocks();
+                unregisterNoisyReceiver();
             }
             if (foregroundStarted) {
-                mediaSession.setPlaybackState(new PlaybackState.Builder()
-                        .setActions(PlaybackState.ACTION_PLAY
-                                | PlaybackState.ACTION_PAUSE
-                                | PlaybackState.ACTION_PLAY_PAUSE
-                                | PlaybackState.ACTION_STOP
-                                | PlaybackState.ACTION_SKIP_TO_NEXT
-                                | PlaybackState.ACTION_SKIP_TO_PREVIOUS)
-                        .setState(PlaybackState.STATE_PAUSED,
-                                PlaybackState.PLAYBACK_POSITION_UNKNOWN, 1f)
-                        .build());
+                mediaSession.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED));
             }
         }
 
-        if (foregroundStarted) {
+        if (result.updateSessionAndNotification && foregroundStarted) {
             notificationManager.notify(NOTIFICATION_ID, buildNotification());
         }
     }
 
-    /**
-     * Promotes the service to the foreground. Called on the first playing state,
-     * which can only originate from an explicit user gesture while the activity
-     * is visible — satisfying Android 12+ background FGS-start restrictions.
-     */
-    private void ensureForeground() {
-        if (foregroundStarted) {
+    private void acquireLocks() {
+        if (wakeLock != null && !wakeLock.isHeld()) {
+            wakeLock.acquire();
+        }
+        if (wifiLock != null && !wifiLock.isHeld()) {
+            wifiLock.acquire();
+        }
+    }
+
+    private void releaseLocks() {
+        if (wakeLock != null && wakeLock.isHeld()) {
+            wakeLock.release();
+        }
+        if (wifiLock != null && wifiLock.isHeld()) {
+            wifiLock.release();
+        }
+    }
+
+    private void registerNoisyReceiver() {
+        if (noisyReceiverRegistered) {
+            return;
+        }
+        IntentFilter filter = new IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(noisyReceiver, filter, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(noisyReceiver, filter);
+        }
+        noisyReceiverRegistered = true;
+    }
+
+    private void unregisterNoisyReceiver() {
+        if (!noisyReceiverRegistered) {
             return;
         }
         try {
-            startForeground(NOTIFICATION_ID, buildNotification());
+            unregisterReceiver(noisyReceiver);
+        } catch (IllegalArgumentException ignored) {
+            // Already unregistered.
+        }
+        noisyReceiverRegistered = false;
+    }
+
+    /**
+     * Promotes the service to the foreground with the {@code mediaPlayback}
+     * service type (API 29+). Called on {@code ACTION_START} (from
+     * {@code startForegroundService}) and on playing state reports.
+     */
+    private void ensureForeground(boolean force) {
+        if (foregroundStarted && !force) {
+            return;
+        }
+        try {
+            Notification notification = buildNotification();
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIFICATION_ID, notification,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK);
+            } else {
+                startForeground(NOTIFICATION_ID, notification);
+            }
             foregroundStarted = true;
-            Log.i(TAG, "foreground service started (media notification active)");
+            Log.i(TAG, "foreground service active (mediaPlayback notification)");
         } catch (RuntimeException e) {
-            // Should not happen (first play always comes from a visible UI),
-            // but never crash the app over a notification. updateState() will
-            // retry on the next state report.
             Log.e(TAG, "startForeground failed: " + e.getClass().getSimpleName()
                     + ": " + e.getMessage());
         }
     }
 
     // --------------------------------------------------------------- commands
+
+    private void handleUserPlay() {
+        stateTracker.onExplicitPlay();
+        dispatch("play");
+    }
+
+    private void handleUserPause() {
+        boolean abandon = stateTracker.onExplicitPauseOrStop();
+        if (abandon) {
+            abandonAudioFocus();
+        }
+        dispatch("pause");
+    }
+
+    private void handleUserStop() {
+        handleUserPause();
+        if (commandHandler == null) {
+            stopSelf();
+        }
+    }
 
     private void dispatch(String command) {
         CommandHandler h = commandHandler;
@@ -335,17 +403,31 @@ public class PlaybackService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : null;
+        if (ACTION_START.equals(action)) {
+            // Always satisfy startForegroundService()'s startForeground() contract.
+            ensureForeground(true);
+            return START_NOT_STICKY;
+        }
         if (action != null) {
+            // Notification actions use PendingIntent.getForegroundService(), so
+            // ensure startForeground() is called if the service wasn't promoted yet.
+            ensureForeground(false);
             switch (action) {
                 case ACTION_PLAY:
-                    dispatch("play");
+                    handleUserPlay();
                     break;
                 case ACTION_PAUSE:
+                    handleUserPause();
+                    break;
                 case ACTION_STOP:
-                    dispatch("pause");
+                    handleUserStop();
                     break;
                 case ACTION_TOGGLE:
-                    dispatch(playing ? "pause" : "play");
+                    if (stateTracker.isPlaying()) {
+                        handleUserPause();
+                    } else {
+                        handleUserPlay();
+                    }
                     break;
                 case ACTION_NEXT:
                     dispatch("next");
@@ -370,7 +452,12 @@ public class PlaybackService extends Service {
         if (audioManager == null || focusRequest == null) {
             return;
         }
-        audioManager.requestAudioFocus(focusRequest);
+        int res = audioManager.requestAudioFocus(focusRequest);
+        boolean granted = res == AudioManager.AUDIOFOCUS_REQUEST_GRANTED;
+        stateTracker.onFocusRequestResult(granted);
+        if (!granted) {
+            Log.w(TAG, "requestAudioFocus returned " + res);
+        }
     }
 
     private void abandonAudioFocus() {
@@ -378,32 +465,18 @@ public class PlaybackService extends Service {
             return;
         }
         audioManager.abandonAudioFocusRequest(focusRequest);
+        stateTracker.onFocusAbandoned();
     }
 
     private void onAudioFocusChange(int focusChange) {
-        switch (focusChange) {
-            case AudioManager.AUDIOFOCUS_LOSS:
-                resumeOnFocusGain = false;
-                if (playing) {
-                    dispatch("pause");
-                }
-                break;
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT:
-            case AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK:
-                // Phone call / other transient interruption: pause, resume after.
-                if (playing) {
-                    resumeOnFocusGain = true;
-                    dispatch("pause");
-                }
-                break;
-            case AudioManager.AUDIOFOCUS_GAIN:
-                if (resumeOnFocusGain) {
-                    resumeOnFocusGain = false;
-                    dispatch("play");
-                }
-                break;
-            default:
-                break;
+        PlaybackStateTracker.FocusResult res = stateTracker.onAudioFocusChange(focusChange);
+        if (res.abandonFocus) {
+            abandonAudioFocus();
+        }
+        if (res.command == PlaybackStateTracker.Command.PAUSE) {
+            dispatch("pause");
+        } else if (res.command == PlaybackStateTracker.Command.PLAY) {
+            dispatch("play");
         }
     }
 
@@ -419,18 +492,20 @@ public class PlaybackService extends Service {
     private PendingIntent actionIntent(String action, int requestCode) {
         Intent i = new Intent(this, PlaybackService.class);
         i.setAction(action);
-        return PendingIntent.getService(this, requestCode, i,
+        return PendingIntent.getForegroundService(this, requestCode, i,
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
     private Notification buildNotification() {
-        boolean showPause = playing;
+        boolean showPause = stateTracker.isPlaying();
+        String currentTitle = stateTracker.getTitle();
+        String currentArtist = stateTracker.getArtist();
         Notification.Builder builder = new Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(R.drawable.ic_notification)
-                .setContentTitle(title.isEmpty() ? getString(R.string.notification_title) : title)
-                .setContentText(artist.isEmpty() ? getString(R.string.notification_idle) : artist)
+                .setContentTitle(currentTitle.isEmpty() ? getString(R.string.notification_title) : currentTitle)
+                .setContentText(currentArtist.isEmpty() ? getString(R.string.notification_idle) : currentArtist)
                 .setContentIntent(openAppIntent())
-                .setOngoing(playing)
+                .setOngoing(showPause)
                 .setOnlyAlertOnce(true)
                 .setVisibility(Notification.VISIBILITY_PUBLIC)
                 .setShowWhen(false)
@@ -460,12 +535,8 @@ public class PlaybackService extends Service {
     @Override
     public void onDestroy() {
         cancelPendingStop();
-        if (wakeLock != null && wakeLock.isHeld()) {
-            wakeLock.release();
-        }
-        if (wifiLock != null && wifiLock.isHeld()) {
-            wifiLock.release();
-        }
+        unregisterNoisyReceiver();
+        releaseLocks();
         abandonAudioFocus();
         if (mediaSession != null) {
             mediaSession.setActive(false);
@@ -473,7 +544,8 @@ public class PlaybackService extends Service {
             mediaSession = null;
         }
         if (foregroundStarted) {
-            stopForeground(true);
+            stopForeground(Service.STOP_FOREGROUND_REMOVE);
+            foregroundStarted = false;
         }
         super.onDestroy();
     }

@@ -55,7 +55,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     private static final String PREFS = "chiroot_prefs";
     private static final String PREF_ASKED_NOTIFICATIONS = "asked_notifications";
 
-    private WebView webView;
+    private BackgroundAudioWebView webView;
     private View splash;
     private View errorPanel;
     private TextView errorMessage;
@@ -65,6 +65,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     private ValueCallback<Uri[]> filePathCallback;
     private boolean mediaBridgeInjected;
     private boolean splashHidden;
+    private boolean appInBackground;
 
     // Latest media state, used to (re)push state when the service binds.
     private boolean lastPlaying;
@@ -161,7 +162,10 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);          // Supabase auth stores its session here
         settings.setDatabaseEnabled(true);
-        settings.setMediaPlaybackRequiresUserGesture(true); // never bypass gesture rules
+        // Required so lock-screen/notification controls (evaluateJavascript),
+        // audio-focus auto-resume, error retries, and background queue
+        // auto-advance are never blocked with NotAllowedError.
+        settings.setMediaPlaybackRequiresUserGesture(false);
         settings.setCacheMode(WebSettings.LOAD_DEFAULT);
         settings.setAllowContentAccess(true);
         settings.setAllowFileAccess(false);
@@ -192,6 +196,8 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
         // no arbitrary JS execution bridge. Only reachable from allowlisted pages
         // because navigation itself is restricted to trusted origins.
         webView.addJavascriptInterface(new MediaBridge(), "ChirootNative");
+        // Allow renderer priority to follow visibility until audio starts playing.
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true);
     }
 
     // ---------------------------------------------------------------- WebView
@@ -267,6 +273,7 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
             CookieManager.getInstance().flush();
             if (TrustedOrigins.isTrustedUrl(url)) {
                 injectMediaBridge();
+                notifyWebViewBackgroundState(appInBackground);
                 queryMediaState();
             }
             logHost("page finished", url);
@@ -402,6 +409,15 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
                 lastPlaying = playing;
                 lastTitle = title == null ? "" : title;
                 lastArtist = artist == null ? "" : artist;
+                if (webView != null) {
+                    webView.setKeepAwakeForAudio(playing && !isFinishing());
+                    webView.setRendererPriorityPolicy(
+                            WebView.RENDERER_PRIORITY_IMPORTANT, !playing);
+                }
+                if (playing && !isFinishing()
+                        && (playbackService == null || !playbackService.isForegroundStarted())) {
+                    PlaybackService.ensureStarted(MainActivity.this);
+                }
                 if (serviceBound && playbackService != null) {
                     playbackService.updateState(lastPlaying, lastTitle, lastArtist);
                 }
@@ -441,6 +457,12 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
                 "window.__chirootControl && window.__chirootControl('query');", null);
     }
 
+    private void notifyWebViewBackgroundState(boolean inBackground) {
+        webView.evaluateJavascript(
+                "window.__chirootSetBackground && window.__chirootSetBackground("
+                        + inBackground + ");", null);
+    }
+
     /** Called by {@link PlaybackService} for notification / headset buttons. */
     @Override
     public void onMediaCommand(String command) {
@@ -451,6 +473,11 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
             String safe = command.replaceAll("[^a-z]", "");
             if (safe.isEmpty()) {
                 return;
+            }
+            if ("play".equals(safe) || "next".equals(safe) || "prev".equals(safe)) {
+                webView.setKeepAwakeForAudio(!isFinishing());
+                webView.setRendererPriorityPolicy(
+                        WebView.RENDERER_PRIORITY_IMPORTANT, false);
             }
             webView.evaluateJavascript(
                     "window.__chirootControl && window.__chirootControl('" + safe + "');",
@@ -463,9 +490,12 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     @Override
     protected void onResume() {
         super.onResume();
+        appInBackground = false;
         if (webView != null) {
-            // Never call webView.onPause(): it would pause page timers and break
-            // background/locked-screen playback.
+            // Never call webView.onPause() or pauseTimers(): they halt page
+            // timers/Web Audio and break background/locked-screen playback.
+            webView.resumeTimers();
+            notifyWebViewBackgroundState(false);
             queryMediaState();
         }
     }
@@ -481,11 +511,18 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     @Override
     protected void onStop() {
         super.onStop();
+        appInBackground = true;
         // Re-sync playback truth right before the app leaves the foreground so
         // the service/wake lock reflect the real media state while the screen
-        // is off (the page answers while hidden).
+        // is off, and inform the JS bridge of the real background state even
+        // while BackgroundAudioWebView keeps Chromium marked VISIBLE.
         if (webView != null) {
-            queryMediaState();
+            if (isFinishing()) {
+                webView.setKeepAwakeForAudio(false);
+            } else {
+                notifyWebViewBackgroundState(true);
+                queryMediaState();
+            }
         }
     }
 
@@ -520,11 +557,14 @@ public class MainActivity extends Activity implements PlaybackService.CommandHan
     @Override
     protected void onDestroy() {
         if (serviceBound) {
-            playbackService.setCommandHandler(null);
+            if (playbackService != null) {
+                playbackService.setCommandHandler(null);
+            }
             unbindService(serviceConnection);
             serviceBound = false;
         }
         if (webView != null) {
+            webView.setKeepAwakeForAudio(false);
             webView.removeJavascriptInterface("ChirootNative");
             webView.stopLoading();
             webView.setWebViewClient(null);
