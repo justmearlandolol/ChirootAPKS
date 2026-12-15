@@ -69,13 +69,43 @@ jobs:
           fi
 
       - name: Run unit tests
-        run: gradle :app:testDebugUnitTest --stacktrace
+        run: |
+          set -o pipefail
+          gradle :app:testDebugUnitTest --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/tests.log" \
+            || { {
+              echo '### Unit test step failed'
+              echo '```'
+              grep -E "FAILED|What went wrong|^e: |error:|Caused by:" -A 12 "$RUNNER_TEMP/tests.log" | tail -n 150
+              echo '--- log tail ---'
+              tail -n 60 "$RUNNER_TEMP/tests.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
 
       - name: Build debug APK
-        run: gradle :app:assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle :app:assembleDebug --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/debug.log" \
+            || { {
+              echo '### Debug build failed'
+              echo '```'
+              grep -E "FAILED|What went wrong|^e: |error:|Caused by:" -A 12 "$RUNNER_TEMP/debug.log" | tail -n 150
+              echo '--- log tail ---'
+              tail -n 60 "$RUNNER_TEMP/debug.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
 
       - name: Build release APK
-        run: gradle :app:assembleRelease --stacktrace
+        run: |
+          set -o pipefail
+          gradle :app:assembleRelease --stacktrace --console=plain 2>&1 | tee "$RUNNER_TEMP/release.log" \
+            || { {
+              echo '### Release build failed'
+              echo '```'
+              grep -E "FAILED|What went wrong|^e: |error:|Caused by:" -A 12 "$RUNNER_TEMP/release.log" | tail -n 150
+              echo '--- log tail ---'
+              tail -n 60 "$RUNNER_TEMP/release.log"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"; exit 1; }
 
       - name: Upload test reports
         if: always()
